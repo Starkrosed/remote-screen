@@ -1,0 +1,12 @@
+# Local host configs & auth secrets (copy from config.example.ini)
+config.ini
+targets/*.ini
+!targets/example.ini
+client/.screen_token
+client/.inst.txt
+
+# Python & OS artifacts
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db

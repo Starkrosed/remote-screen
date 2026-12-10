@@ -1,0 +1,20 @@
+[Unit]
+Description=ssh-screen v3 remote desktop (VA-API H.264 + Clipboard + IME)
+After=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/ssh-screen
+ExecStart=/usr/bin/python3 %h/ssh-screen/screen_server.py
+Environment=SSH_SCREEN_BIND=0.0.0.0
+Environment=SSH_SCREEN_PORT=8000
+Environment=SSH_SCREEN_FPS=30
+Environment=SSH_SCREEN_QUALITY_PRESET=balanced
+# The server auto-detects the display and Xauthority; uncomment to pin them:
+#Environment=SSH_SCREEN_DISPLAY=:0
+#Environment=SSH_SCREEN_XAUTHORITY=%t/gdm/Xauthority
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

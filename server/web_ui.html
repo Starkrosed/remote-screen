@@ -1,0 +1,866 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Remote Screen v3 - Ultra-Low-Latency Desktop</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; background: #0d0f12; overflow: hidden;
+    user-select: none; -webkit-user-select: none;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  #scr {
+    display: block; width: 100vw; height: 100vh; object-fit: contain;
+    cursor: default;
+  }
+  #hudZone {
+    position: fixed; top: 0; left: 0; right: 0; height: 42px; z-index: 10;
+    display: flex; justify-content: center; pointer-events: auto;
+  }
+  #bar {
+    margin-top: 6px; padding: 5px 14px; border-radius: 10px;
+    background: rgba(20, 24, 30, 0.88); backdrop-filter: blur(8px);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: #e6edf3; font-size: 12.5px;
+    display: flex; align-items: center; gap: 10px;
+    opacity: 0; transform: translateY(-6px);
+    transition: opacity 0.18s ease, transform 0.18s ease;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  }
+  #hudZone:hover #bar, #bar.pinned {
+    opacity: 1; transform: translateY(0);
+  }
+  .badge {
+    padding: 2px 7px; border-radius: 5px; font-weight: 600; font-size: 11.5px;
+    background: #1f2937; color: #9ca3af;
+  }
+  .badge.ok { background: rgba(16, 185, 129, 0.2); color: #34d399; }
+  .badge.warn { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
+  .sep { width: 1px; height: 16px; background: rgba(255,255,255,0.14); }
+  .grp { display: inline-flex; gap: 3px; background: #161b22; padding: 2px; border-radius: 6px; }
+  button {
+    background: transparent; color: #c9d1d9; border: none;
+    padding: 3px 8px; border-radius: 4px; font-size: 12px; cursor: pointer;
+    transition: background 0.12s, color 0.12s;
+  }
+  button:hover { background: rgba(255,255,255,0.1); color: #fff; }
+  button.active { background: #238636; color: #fff; font-weight: 600; }
+  button.act-btn { background: #21262d; border: 1px solid #30363d; }
+  button.act-btn:hover { background: #30363d; }
+  #metrics { color: #7ee787; font-variant-numeric: tabular-nums; min-width: 120px; text-align: right; }
+  #clipPanel {
+    position: fixed; top: 48px; left: 50%; transform: translateX(-50%);
+    width: min(520px, 92vw); padding: 12px; border-radius: 12px; z-index: 15;
+    background: rgba(20, 24, 30, 0.96); backdrop-filter: blur(10px);
+    border: 1px solid rgba(255, 255, 255, 0.14); color: #e6edf3;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    display: none; flex-direction: column; gap: 8px;
+  }
+  #clipPanel.open { display: flex; }
+  #clipPanelHeader { display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; color: #9ca3af; }
+  #clipBox {
+    width: 100%; height: 120px; resize: vertical; padding: 8px 10px;
+    border-radius: 8px; border: 1px solid #30363d; background: #0d1117; color: #e6edf3;
+    font: 13px/1.45 ui-monospace, SFMono-Regular, Consolas, "Microsoft YaHei", monospace;
+    outline: none; user-select: text; -webkit-user-select: text;
+  }
+  #clipBox:focus { border-color: #388bfd; }
+  #clipActions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  #clipImgWrap { display: none; flex-direction: column; gap: 6px; padding-top: 4px; border-top: 1px solid rgba(255,255,255,0.1); }
+  #clipImgWrap.show { display: flex; }
+  #clipImgPrev { max-width: 100%; max-height: 160px; object-fit: contain; border-radius: 6px; border: 1px solid #30363d; background: #0d1117; }
+  #imeProxy {
+    position: fixed; left: 50%; top: 50%; width: 2px; height: 22px;
+    padding: 0; margin: 0; border: 0; outline: none; overflow: hidden;
+    background: transparent; color: transparent; caret-color: transparent;
+    opacity: 1; pointer-events: none; z-index: 1; font-size: 16px; line-height: 22px;
+  }
+  #imePreedit {
+    position: fixed; left: 50%; top: 50%;
+    display: none; max-width: calc(100vw - 24px); overflow: hidden; text-overflow: ellipsis;
+    padding: 1px 7px; border-radius: 5px; z-index: 25; pointer-events: none;
+    background: rgba(255, 255, 255, 0.96); color: #1f2328;
+    border: 1px solid rgba(0, 0, 0, 0.14); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
+    font: 15px/20px "Segoe UI", "Microsoft YaHei", sans-serif; white-space: pre;
+    text-decoration: underline dotted #6b7280; text-underline-offset: 3px;
+  }
+</style>
+</head>
+<body>
+<div id="hudZone">
+  <div id="bar" class="pinned">
+    <b>Remote Screen v3</b>
+    <span id="stat" class="badge warn">连接中...</span>
+    <div class="sep"></div>
+
+    <span>引擎</span>
+    <div class="grp">
+      <button id="m-h264" onclick="setConfig({mode:'h264'})" title="Intel QuickSync VA-API 硬件 H.264 + 浏览器 GPU WebCodecs">H.264 硬件</button>
+      <button id="m-jpeg" onclick="setConfig({mode:'jpeg'})" title="MIT-SHM + TurboJPEG 4:4:4 脏分片（代码文字零色度损失）">JPEG 锐利文字</button>
+    </div>
+
+    <span>帧率</span>
+    <div class="grp">
+      <button id="f-15" onclick="setConfig({fps:15})">15</button>
+      <button id="f-30" onclick="setConfig({fps:30})">30</button>
+      <button id="f-60" onclick="setConfig({fps:60})">60</button>
+    </div>
+
+    <span>画质</span>
+    <div class="grp">
+      <button id="q-fast" onclick="setConfig({quality:'fast'})">流畅</button>
+      <button id="q-balanced" onclick="setConfig({quality:'balanced'})">均衡</button>
+      <button id="q-ultra" onclick="setConfig({quality:'ultra'})">原画</button>
+    </div>
+
+    <div class="sep"></div>
+    <button class="act-btn" onclick="toggleFullscreen()">全屏</button>
+    <button class="act-btn" onclick="sendCombo('ctrl+alt+t')">终端</button>
+    <button id="clipBtn" class="act-btn" onclick="toggleClipPanel()">剪贴板</button>
+    <span id="metrics">-- fps · -- kbps</span>
+  </div>
+</div>
+<div id="clipPanel">
+  <div id="clipPanelHeader">
+    <span>双向剪贴板共享（支持 Ctrl+V 直贴文本/截图，或在此手动收发中文）</span>
+    <button class="act-btn" onclick="closeClipPanel()">关闭</button>
+  </div>
+  <textarea id="clipBox" writingsuggestions="false" data-ms-editor="false" placeholder="在这里粘贴/输入文本（支持中文）后点发送到 Linux，或查看 Linux 复制的内容..."></textarea>
+  <div id="clipActions">
+    <button class="active" onclick="sendClipToRemote(false)">发送到 Linux</button>
+    <button class="act-btn" onclick="sendClipToRemote(true)">发送并粘贴</button>
+    <button class="act-btn" onclick="pullClipFromRemote()">从 Linux 拉取</button>
+    <button class="act-btn" onclick="copyClipBoxToLocal()">复制到本机</button>
+  </div>
+  <div id="clipImgWrap">
+    <div style="display:flex;align-items:center;justify-content:space-between;font-size:12px;color:#9ca3af;">
+      <span>Linux 剪贴板图片预览</span>
+      <button class="act-btn" onclick="copyClipImgToLocal()">复制图片到本机</button>
+    </div>
+    <img id="clipImgPrev" alt="clipboard preview">
+  </div>
+</div>
+<input id="imeProxy" type="text" tabindex="-1" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" writingsuggestions="false" data-ms-editor="false" data-gramm="false" data-form-type="other" aria-hidden="true">
+<div id="imePreedit" aria-hidden="true"></div>
+<canvas id="scr"></canvas>
+
+<script>
+const canvas = document.getElementById('scr');
+const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+const statEl = document.getElementById('stat');
+const barEl = document.getElementById('bar');
+const metricsEl = document.getElementById('metrics');
+const clipPanel = document.getElementById('clipPanel');
+const clipBox = document.getElementById('clipBox');
+const clipImgWrap = document.getElementById('clipImgWrap');
+const clipImgPrev = document.getElementById('clipImgPrev');
+const imeProxy = document.getElementById('imeProxy');
+const imePreedit = document.getElementById('imePreedit');
+
+const hasWebCodecs = typeof window.VideoDecoder === 'function';
+const wsProto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+const querySuffix = location.search || '';
+
+let videoWs = null;
+let ctlWs = null;
+let decoder = null;
+let configuredCodec = '';
+let currentState = { mode: hasWebCodecs ? 'h264' : 'jpeg', fps: 30, quality: 'balanced' };
+let lastSyncedText = '';
+let lastClipImgBlob = null;
+let pendingPasteTimer = 0;
+let pendingPasteCombo = 'ctrl+v';
+let imeComposing = false;
+
+let frameCounter = 0;
+let byteCounter = 0;
+let lastMetricT = performance.now();
+
+setTimeout(() => barEl.classList.remove('pinned'), 3500);
+
+function updateButtons(info) {
+  currentState = { ...currentState, ...info };
+  for (const m of ['h264', 'jpeg']) {
+    const el = document.getElementById('m-' + m);
+    if (el) {
+      el.classList.toggle('active', currentState.mode === m);
+      if (m === 'h264' && (!hasWebCodecs || info.hw_h264 === false)) {
+        el.disabled = true;
+        el.style.opacity = '0.4';
+      }
+    }
+  }
+  for (const f of [15, 30, 60]) {
+    const el = document.getElementById('f-' + f);
+    if (el) el.classList.toggle('active', Number(currentState.fps) === f);
+  }
+  for (const q of ['fast', 'balanced', 'ultra']) {
+    const el = document.getElementById('q-' + q);
+    if (el) el.classList.toggle('active', currentState.quality === q);
+  }
+}
+
+function setConfig(patch) {
+  if (patch.mode === 'h264' && !hasWebCodecs) {
+    patch.mode = 'jpeg';
+  }
+  if (videoWs && videoWs.readyState === WebSocket.OPEN) {
+    videoWs.send(JSON.stringify({ cmd: 'config', ...patch }));
+  }
+}
+
+function sendAck(seq) {
+  if (!videoWs || videoWs.readyState !== WebSocket.OPEN) return;
+  const buf = new ArrayBuffer(5);
+  const dv = new DataView(buf);
+  dv.setUint8(0, 0x81);
+  dv.setUint32(1, seq, true);
+  videoWs.send(buf);
+}
+
+function requestPLI() {
+  if (videoWs && videoWs.readyState === WebSocket.OPEN) {
+    videoWs.send(JSON.stringify({ cmd: 'pli' }));
+  }
+}
+
+function recordMetrics(nbytes) {
+  frameCounter++;
+  byteCounter += nbytes;
+  const now = performance.now();
+  const dt = now - lastMetricT;
+  if (dt >= 1000) {
+    const fps = Math.round((frameCounter * 1000) / dt);
+    const kbps = Math.round((byteCounter * 8) / dt);
+    const label = kbps >= 1000 ? (kbps / 1000).toFixed(1) + ' Mbps' : kbps + ' kbps';
+    metricsEl.textContent = `${fps} fps · ${label}`;
+    frameCounter = 0;
+    byteCounter = 0;
+    lastMetricT = now;
+  }
+}
+
+// --- H.264 Annex-B SPS parser & WebCodecs VideoDecoder -----------------------
+
+function parseCodecFromAnnexB(u8) {
+  const n = u8.length;
+  for (let i = 0; i < n - 7; i++) {
+    if (u8[i] === 0 && u8[i + 1] === 0) {
+      let nalIdx = -1;
+      if (u8[i + 2] === 1) nalIdx = i + 3;
+      else if (u8[i + 2] === 0 && u8[i + 3] === 1) nalIdx = i + 4;
+      if (nalIdx > 0 && nalIdx + 3 < n) {
+        const nalType = u8[nalIdx] & 0x1f;
+        if (nalType === 7) {
+          const h = (b) => b.toString(16).padStart(2, '0');
+          return `avc1.${h(u8[nalIdx + 1])}${h(u8[nalIdx + 2])}${h(u8[nalIdx + 3])}`;
+        }
+        i = nalIdx;
+      }
+    }
+  }
+  return 'avc1.42c028';
+}
+
+function ensureDecoder(codecStr) {
+  if (decoder && decoder.state === 'configured' && configuredCodec === codecStr) {
+    return true;
+  }
+  try {
+    if (decoder && decoder.state !== 'closed') decoder.close();
+  } catch (_) {}
+
+  try {
+    decoder = new VideoDecoder({
+      output(frame) {
+        if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+          canvas.width = frame.displayWidth;
+          canvas.height = frame.displayHeight;
+        }
+        ctx.drawImage(frame, 0, 0);
+        frame.close();
+      },
+      error(err) {
+        console.warn('VideoDecoder error, requesting IDR:', err);
+        configuredCodec = '';
+        requestPLI();
+      }
+    });
+    decoder.configure({
+      codec: codecStr,
+      optimizeForLatency: true,
+      hardwareAcceleration: 'prefer-hardware'
+    });
+    configuredCodec = codecStr;
+    return true;
+  } catch (e) {
+    console.warn('WebCodecs H.264 unavailable, switching to JPEG tiles:', e);
+    setConfig({ mode: 'jpeg' });
+    return false;
+  }
+}
+
+let waitingKey = true;
+
+function handleH264Packet(u8, dv) {
+  if (!hasWebCodecs) {
+    setConfig({ mode: 'jpeg' });
+    return;
+  }
+  const seq = dv.getUint32(1, true);
+  const isKey = (u8[5] & 1) === 1;
+  const au = u8.subarray(6);
+  sendAck(seq);
+
+  if (isKey) {
+    const codec = parseCodecFromAnnexB(au);
+    if (!ensureDecoder(codec)) return;
+    waitingKey = false;
+  } else if (waitingKey || !decoder || decoder.state !== 'configured') {
+    requestPLI();
+    return;
+  }
+
+  try {
+    decoder.decode(new EncodedVideoChunk({
+      type: isKey ? 'key' : 'delta',
+      timestamp: seq * 16666,
+      data: au
+    }));
+    recordMetrics(au.length);
+  } catch (_) {
+    waitingKey = true;
+    requestPLI();
+  }
+}
+
+// --- Dirty-Strip JPEG decoder ------------------------------------------------
+
+let jpegChain = Promise.resolve();
+
+function handleJpegTilesPacket(buf, u8, dv) {
+  const seq = dv.getUint32(1, true);
+  const w = dv.getUint16(5, true);
+  const h = dv.getUint16(7, true);
+  const count = dv.getUint16(9, true);
+  let pos = 11;
+  const strips = [];
+
+  for (let i = 0; i < count && pos + 8 <= u8.length; i++) {
+    const y0 = dv.getUint16(pos, true);
+    const sh = dv.getUint16(pos + 2, true);
+    const jlen = dv.getUint32(pos + 4, true);
+    pos += 8;
+    if (pos + jlen > u8.length) break;
+    const slice = buf.slice(pos, pos + jlen);
+    strips.push({ y0, sh, blob: new Blob([slice], { type: 'image/jpeg' }) });
+    pos += jlen;
+  }
+
+  jpegChain = jpegChain.then(async () => {
+    const bmps = await Promise.all(strips.map((s) => createImageBitmap(s.blob)));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    for (let i = 0; i < bmps.length; i++) {
+      ctx.drawImage(bmps[i], 0, strips[i].y0);
+      bmps[i].close();
+    }
+    sendAck(seq);
+    recordMetrics(u8.length);
+  }).catch(() => {
+    sendAck(seq);
+  });
+}
+
+// --- Dual WebSocket Connection Managers --------------------------------------
+
+function connectVideo() {
+  const prefMode = hasWebCodecs ? currentState.mode : 'jpeg';
+  const sep = querySuffix ? '&' : '?';
+  const url = `${wsProto}${location.host}/ws/video${querySuffix}${sep}mode=${prefMode}`;
+  const ws = new WebSocket(url);
+  ws.binaryType = 'arraybuffer';
+  videoWs = ws;
+  waitingKey = true;
+
+  ws.onopen = () => {
+    statEl.textContent = '已连接';
+    statEl.className = 'badge ok';
+  };
+
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === 'string') {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'info') updateButtons(msg);
+      } catch (_) {}
+      return;
+    }
+    const buf = ev.data;
+    const u8 = new Uint8Array(buf);
+    if (u8.length < 6) return;
+    const dv = new DataView(buf);
+    if (u8[0] === 0x01) {
+      handleH264Packet(u8, dv);
+    } else if (u8[0] === 0x02) {
+      handleJpegTilesPacket(buf, u8, dv);
+    }
+  };
+
+  ws.onclose = () => {
+    statEl.textContent = '重连中...';
+    statEl.className = 'badge warn';
+    setTimeout(connectVideo, 350);
+  };
+  ws.onerror = () => ws.close();
+}
+
+function toggleClipPanel() {
+  if (clipPanel.classList.contains('open')) {
+    closeClipPanel();
+  } else {
+    clipPanel.classList.add('open');
+    clipBox.focus();
+  }
+}
+
+function showImePreedit(text) {
+  if (text) {
+    imePreedit.textContent = text;
+    imePreedit.style.display = 'block';
+  } else {
+    imePreedit.textContent = '';
+    imePreedit.style.display = 'none';
+  }
+}
+
+function focusImeProxy(clientX, clientY) {
+  if (clipPanel.classList.contains('open')) return;
+  let moved = false;
+  if (typeof clientX === 'number' && typeof clientY === 'number') {
+    const x = Math.max(12, Math.min(window.innerWidth - 260, Math.round(clientX)));
+    const y = Math.max(44, Math.min(window.innerHeight - 120, Math.round(clientY)));
+    imeProxy.style.left = x + 'px';
+    imeProxy.style.top = y + 'px';
+    imePreedit.style.left = x + 'px';
+    imePreedit.style.top = y + 'px';
+    moved = true;
+  }
+  if (document.activeElement !== imeProxy) {
+    try { imeProxy.focus({ preventScroll: true }); } catch (_) {}
+  } else if (moved && !imeComposing) {
+    try {
+      imeProxy.blur();
+      imeProxy.focus({ preventScroll: true });
+    } catch (_) {}
+  }
+}
+
+function isEditableNonProxy(el) {
+  return !!(el && el !== imeProxy && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT'));
+}
+
+function isImeKeyEvent(e) {
+  return !!(imeComposing || e.isComposing || e.key === 'Process' || e.keyCode === 229 || e.key === 'Dead');
+}
+
+function commitImeText(text) {
+  if (!text) return;
+  sendCtlJson({ t: 'ime_text', text });
+}
+
+function closeClipPanel() {
+  clipPanel.classList.remove('open');
+  if (document.activeElement === clipBox) clipBox.blur();
+  focusImeProxy();
+}
+
+function sendClipToRemote(andPaste) {
+  const text = clipBox.value;
+  if (!text) return;
+  lastSyncedText = text;
+  if (andPaste) {
+    closeClipPanel();
+    sendCtlJson({ t: 'clip_paste', text, combo: 'ctrl+v' });
+  } else {
+    sendCtlJson({ t: 'clip_set', text });
+  }
+}
+
+function pullClipFromRemote() {
+  sendCtlJson({ t: 'clip_get' });
+}
+
+async function copyClipBoxToLocal() {
+  if (!clipBox.value) return;
+  try {
+    await navigator.clipboard.writeText(clipBox.value);
+  } catch (_) {
+    clipBox.select();
+    document.execCommand('copy');
+  }
+}
+
+async function copyClipImgToLocal() {
+  if (!lastClipImgBlob || !window.ClipboardItem) return;
+  try {
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': lastClipImgBlob })]);
+  } catch (_) {}
+}
+
+function b64ToBlob(b64, mime) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: mime });
+}
+
+function connectControl() {
+  const url = `${wsProto}${location.host}/ws/ctl${querySuffix}`;
+  const ws = new WebSocket(url);
+  ws.binaryType = 'arraybuffer';
+  ctlWs = ws;
+
+  ws.onmessage = async (ev) => {
+    if (typeof ev.data !== 'string') return;
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'cursor_shape' && msg.b64) {
+        // 0.0ms native OS hardware cursor with exact remote XFixes hotspot!
+        if (msg.w <= 128 && msg.h <= 128) {
+          canvas.style.cursor = `url(data:image/png;base64,${msg.b64}) ${msg.hx} ${msg.hy}, default`;
+        }
+      } else if (msg.type === 'clip_text' && typeof msg.text === 'string') {
+        lastSyncedText = msg.text;
+        clipBox.value = msg.text;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(msg.text).catch(() => {});
+        }
+      } else if (msg.type === 'clip_img' && msg.b64) {
+        const blob = b64ToBlob(msg.b64, 'image/png');
+        lastClipImgBlob = blob;
+        if (clipImgPrev.dataset.url) URL.revokeObjectURL(clipImgPrev.dataset.url);
+        const objUrl = URL.createObjectURL(blob);
+        clipImgPrev.dataset.url = objUrl;
+        clipImgPrev.src = objUrl;
+        clipImgWrap.classList.add('show');
+        if (navigator.clipboard && navigator.clipboard.write && window.ClipboardItem) {
+          try {
+            await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  };
+
+  ws.onclose = () => setTimeout(connectControl, 350);
+  ws.onerror = () => ws.close();
+}
+
+connectVideo();
+connectControl();
+
+// --- Compact Zero-HOL-Blocking Input -----------------------------------------
+
+function sendCtlBin(buf) {
+  if (ctlWs && ctlWs.readyState === WebSocket.OPEN) ctlWs.send(buf);
+}
+
+function sendCtlJson(obj) {
+  if (ctlWs && ctlWs.readyState === WebSocket.OPEN) ctlWs.send(JSON.stringify(obj));
+}
+
+function sendCombo(s) { sendCtlJson({ t: 'combo', s }); }
+
+function toggleFullscreen() {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else document.documentElement.requestFullscreen();
+}
+
+function mapCoords(e) {
+  const r = canvas.getBoundingClientRect();
+  const iw = canvas.width || 1920;
+  const ih = canvas.height || 1080;
+  const scale = Math.min(r.width / iw, r.height / ih);
+  const ox = r.left + (r.width - iw * scale) / 2;
+  const oy = r.top + (r.height - ih * scale) / 2;
+  return {
+    x: Math.max(0, Math.min(iw - 1, Math.round((e.clientX - ox) / scale))),
+    y: Math.max(0, Math.min(ih - 1, Math.round((e.clientY - oy) / scale)))
+  };
+}
+
+let pendingMove = null;
+let moveRaf = 0;
+
+function flushMove() {
+  moveRaf = 0;
+  if (!pendingMove) return;
+  const p = pendingMove;
+  pendingMove = null;
+  const buf = new ArrayBuffer(5);
+  const dv = new DataView(buf);
+  dv.setUint8(0, 0x10);
+  dv.setUint16(1, p.x, true);
+  dv.setUint16(3, p.y, true);
+  sendCtlBin(buf);
+}
+
+canvas.addEventListener('mousemove', (e) => {
+  pendingMove = mapCoords(e);
+  if (!moveRaf) moveRaf = requestAnimationFrame(flushMove);
+});
+
+canvas.addEventListener('mousedown', (e) => {
+  e.preventDefault();
+  if (clipPanel.classList.contains('open')) closeClipPanel();
+  focusImeProxy(e.clientX, e.clientY);
+  const p = mapCoords(e);
+  const buf = new ArrayBuffer(6);
+  const dv = new DataView(buf);
+  dv.setUint8(0, 0x11);
+  dv.setUint8(1, e.button + 1);
+  dv.setUint16(2, p.x, true);
+  dv.setUint16(4, p.y, true);
+  sendCtlBin(buf);
+});
+
+window.addEventListener('mouseup', (e) => {
+  const buf = new ArrayBuffer(2);
+  const dv = new DataView(buf);
+  dv.setUint8(0, 0x12);
+  dv.setUint8(1, e.button + 1);
+  sendCtlBin(buf);
+});
+
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const buf = new ArrayBuffer(2);
+  const dv = new DataView(buf);
+  dv.setUint8(0, 0x13);
+  dv.setInt8(1, e.deltaY < 0 ? 1 : -1);
+  sendCtlBin(buf);
+}, { passive: false });
+
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+const CODE2KEY = {
+  Backquote: 'grave', Minus: 'minus', Equal: 'equal', BracketLeft: 'bracketleft',
+  BracketRight: 'bracketright', Backslash: 'backslash', Semicolon: 'semicolon',
+  Quote: 'apostrophe', Comma: 'comma', Period: 'period', Slash: 'slash',
+  IntlBackslash: 'less', IntlRo: 'underscore', IntlYen: 'yen', Space: 'space',
+  Enter: 'Return', NumpadEnter: 'KP_Enter', Tab: 'Tab', Backspace: 'BackSpace',
+  Escape: 'Escape', Delete: 'Delete', Insert: 'Insert', Home: 'Home', End: 'End',
+  PageUp: 'Prior', PageDown: 'Next', ArrowUp: 'Up', ArrowDown: 'Down',
+  ArrowLeft: 'Left', ArrowRight: 'Right', CapsLock: 'Caps_Lock',
+  PrintScreen: 'Print', ScrollLock: 'Scroll_Lock', Pause: 'Pause',
+  NumpadAdd: 'KP_Add', NumpadSubtract: 'KP_Subtract', NumpadMultiply: 'KP_Multiply',
+  NumpadDivide: 'KP_Divide', NumpadDecimal: 'KP_Decimal', NumpadEqual: 'KP_Equal'
+};
+
+function keyName(e) {
+  if (CODE2KEY[e.code]) return CODE2KEY[e.code];
+  let m = /^Key([A-Z])$/.exec(e.code);
+  if (m) return m[1].toLowerCase();
+  m = /^Digit([0-9])$/.exec(e.code);
+  if (m) return m[1];
+  m = /^Numpad([0-9])$/.exec(e.code);
+  if (m) return 'KP_' + m[1];
+  m = /^F([0-9]{1,2})$/.exec(e.code);
+  if (m) return e.code;
+  return e.key;
+}
+
+barEl.addEventListener('click', (e) => {
+  if (e.target && e.target.id !== 'clipBtn' && !clipPanel.classList.contains('open')) {
+    focusImeProxy();
+  }
+});
+
+imeProxy.addEventListener('compositionstart', () => {
+  imeComposing = true;
+});
+
+imeProxy.addEventListener('compositionupdate', (e) => {
+  imeComposing = true;
+  showImePreedit((e.data !== undefined && e.data !== null) ? e.data : imeProxy.value);
+});
+
+imeProxy.addEventListener('compositionend', (e) => {
+  imeComposing = false;
+  showImePreedit('');
+  const txt = (e.data !== undefined && e.data !== null) ? e.data : imeProxy.value;
+  imeProxy.value = '';
+  commitImeText(txt);
+});
+
+imeProxy.addEventListener('input', (e) => {
+  if (imeComposing || e.isComposing) return;
+  if (e.inputType === 'insertCompositionText' || e.inputType === 'deleteCompositionText') return;
+  if (e.inputType === 'insertFromPaste') {
+    imeProxy.value = '';
+    return;
+  }
+  const txt = imeProxy.value;
+  imeProxy.value = '';
+  if (txt) commitImeText(txt);
+});
+
+function modName(e) {
+  if (['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) return e.key;
+  if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') return 'Shift';
+  if (e.code === 'ControlLeft' || e.code === 'ControlRight') return 'Control';
+  if (e.code === 'AltLeft' || e.code === 'AltRight') return 'Alt';
+  if (e.code === 'MetaLeft' || e.code === 'MetaRight') return 'Meta';
+  return '';
+}
+
+document.addEventListener('keydown', (e) => {
+  if (isEditableNonProxy(e.target)) {
+    if (e.key === 'Escape' && clipPanel.classList.contains('open')) closeClipPanel();
+    return;
+  }
+  if (e.key === 'Escape' && clipPanel.classList.contains('open')) {
+    closeClipPanel();
+    return;
+  }
+  const mod = modName(e);
+  if (mod) {
+    if (e.repeat) return;
+    sendCtlJson({ t: 'kd', k: mod });
+    return;
+  }
+  if (!imeComposing && e.ctrlKey && !e.altKey && !e.metaKey && e.code === 'KeyV') {
+    if (e.repeat) return;
+    // Allow browser native paste event to fire so clipboardData is readable without permission prompts.
+    pendingPasteCombo = e.shiftKey ? 'ctrl+shift+v' : 'ctrl+v';
+    if (pendingPasteTimer) clearTimeout(pendingPasteTimer);
+    pendingPasteTimer = setTimeout(() => {
+      pendingPasteTimer = 0;
+      sendCtlJson({ t: 'key', k: 'v' });
+    }, 35);
+    return;
+  }
+  if (isImeKeyEvent(e)) {
+    return;
+  }
+  if (!e.ctrlKey && !e.altKey && !e.metaKey && e.key && e.key.length === 1 && e.key.charCodeAt(0) > 127) {
+    e.preventDefault();
+    commitImeText(e.key);
+    return;
+  }
+  const allowBrowserDefault = (
+    e.key === 'F5' || e.key === 'F11' || e.key === 'F12' ||
+    (e.ctrlKey && e.shiftKey && e.code === 'KeyI')
+  );
+  if (!allowBrowserDefault) e.preventDefault();
+  sendCtlJson({ t: 'key', k: keyName(e) });
+});
+
+document.addEventListener('keyup', (e) => {
+  if (isEditableNonProxy(e.target)) return;
+  const mod = modName(e);
+  if (mod) {
+    sendCtlJson({ t: 'ku', k: mod });
+  }
+});
+
+function fileToPngBase64(file) {
+  return new Promise((resolve) => {
+    if (file.type === 'image/png') {
+      const fr = new FileReader();
+      fr.onload = () => {
+        const res = String(fr.result || '');
+        const idx = res.indexOf(',');
+        resolve(idx >= 0 ? res.slice(idx + 1) : '');
+      };
+      fr.onerror = () => resolve('');
+      fr.readAsDataURL(file);
+      return;
+    }
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      const c = document.createElement('canvas');
+      c.width = img.naturalWidth || img.width;
+      c.height = img.naturalHeight || img.height;
+      c.getContext('2d').drawImage(img, 0, 0);
+      URL.revokeObjectURL(url);
+      const dataUrl = c.toDataURL('image/png');
+      const idx = dataUrl.indexOf(',');
+      resolve(idx >= 0 ? dataUrl.slice(idx + 1) : '');
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve('');
+    };
+    img.src = url;
+  });
+}
+
+document.addEventListener('paste', async (e) => {
+  if (isEditableNonProxy(e.target)) return;
+  if (pendingPasteTimer) {
+    clearTimeout(pendingPasteTimer);
+    pendingPasteTimer = 0;
+  }
+  e.preventDefault();
+  const combo = pendingPasteCombo || 'ctrl+v';
+  const cd = e.clipboardData;
+  if (!cd) {
+    sendCtlJson({ t: 'key', k: 'v' });
+    return;
+  }
+
+  const items = cd.items ? Array.from(cd.items) : [];
+  const imgItem = items.find((it) => it.kind === 'file' && it.type && it.type.startsWith('image/'));
+  if (imgItem) {
+    const file = imgItem.getAsFile();
+    if (file) {
+      const b64 = await fileToPngBase64(file);
+      if (b64) {
+        sendCtlJson({ t: 'clip_paste', b64, combo });
+        return;
+      }
+    }
+  }
+
+  const txt = cd.getData('text/plain');
+  if (txt) {
+    lastSyncedText = txt;
+    clipBox.value = txt;
+    sendCtlJson({ t: 'clip_paste', text: txt, combo });
+    return;
+  }
+
+  sendCtlJson({ t: 'key', k: 'v' });
+});
+
+window.addEventListener('focus', async () => {
+  focusImeProxy();
+  if (!navigator.clipboard || !navigator.clipboard.readText) return;
+  try {
+    const txt = await navigator.clipboard.readText();
+    if (txt && txt !== lastSyncedText) {
+      lastSyncedText = txt;
+      clipBox.value = txt;
+      sendCtlJson({ t: 'clip_set', text: txt });
+    }
+  } catch (_) {}
+});
+
+window.addEventListener('blur', () => {
+  imeComposing = false;
+  showImePreedit('');
+  imeProxy.value = '';
+  sendCtlJson({ t: 'release' });
+});
+
+focusImeProxy();
+</script>
+</body>
+</html>

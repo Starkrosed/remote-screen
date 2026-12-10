@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""Direct physical-NIC TCP_NODELAY forwarder + native Windows clipboard sync.
+
+Forwards 127.0.0.1:PORT -> TARGET_IP:PORT so WebCodecs VideoDecoder runs in a
+SecureContext while bypassing TUN/SSH overhead, and syncs Windows clipboard <->
+Linux X11 clipboard over /ws/clip without browser permission prompts.
+"""
+
+import asyncio
+import base64
+import ctypes
+import hashlib
+import ipaddress
+import json
+import os
+import socket
+import struct
+import sys
+import time
+from urllib.parse import quote
+
+MAX_CLIP_BYTES = 2 * 1024 * 1024
+EXCLUDED_PREFIXES = ("127.", "169.254.", "198.18.", "198.19.")
+VIRTUAL_NETS = (
+    ipaddress.ip_network("192.168.163.0/24"),
+    ipaddress.ip_network("192.168.239.0/24"),
+)
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+OP_CONT = 0x0
+OP_TEXT = 0x1
+OP_CLOSE = 0x8
+OP_PING = 0x9
+OP_PONG = 0xA
+
+
+def canonical_text(s: str) -> str:
+    return s.replace("\r\n", "\n")
+
+
+def text_hash(s: str) -> str:
+    return hashlib.sha256(canonical_text(s).encode("utf-8")).hexdigest()
+
+
+# --- Native Win32 Clipboard Helpers (64-bit safe ctypes) ---------------------
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+
+    CF_UNICODETEXT = 13
+    GMEM_MOVEABLE = 0x0002
+
+    _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    _user32.GetClipboardSequenceNumber.argtypes = []
+    _user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
+    _user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+    _user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+    _user32.OpenClipboard.argtypes = [wintypes.HWND]
+    _user32.OpenClipboard.restype = wintypes.BOOL
+    _user32.CloseClipboard.argtypes = []
+    _user32.CloseClipboard.restype = wintypes.BOOL
+    _user32.EmptyClipboard.argtypes = []
+    _user32.EmptyClipboard.restype = wintypes.BOOL
+    _user32.GetClipboardData.argtypes = [wintypes.UINT]
+    _user32.GetClipboardData.restype = wintypes.HANDLE
+    _user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    _user32.SetClipboardData.restype = wintypes.HANDLE
+
+    _kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    _kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    _kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    _kernel32.GlobalFree.restype = wintypes.HGLOBAL
+    _kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    _kernel32.GlobalLock.restype = ctypes.c_void_p
+    _kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    _kernel32.GlobalUnlock.restype = wintypes.BOOL
+    _kernel32.GlobalSize.argtypes = [wintypes.HGLOBAL]
+    _kernel32.GlobalSize.restype = ctypes.c_size_t
+
+    def win_get_clip_seq() -> int:
+        return int(_user32.GetClipboardSequenceNumber())
+
+    def _open_clipboard_retry() -> bool:
+        for _ in range(5):
+            if _user32.OpenClipboard(None):
+                return True
+            time.sleep(0.015)
+        return False
+
+    def win_read_text():
+        if not _user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+            return None
+        if not _open_clipboard_retry():
+            return None
+        try:
+            handle = _user32.GetClipboardData(CF_UNICODETEXT)
+            if not handle:
+                return None
+            byte_len = _kernel32.GlobalSize(handle)
+            if byte_len == 0 or byte_len > MAX_CLIP_BYTES * 2:
+                return None
+            ptr = _kernel32.GlobalLock(handle)
+            if not ptr:
+                return None
+            try:
+                txt = ctypes.wstring_at(ptr)
+                if len(txt.encode("utf-8")) > MAX_CLIP_BYTES:
+                    return None
+                return txt
+            finally:
+                _kernel32.GlobalUnlock(handle)
+        finally:
+            _user32.CloseClipboard()
+
+    def win_write_text(text: str) -> bool:
+        if text is None:
+            return False
+        win_txt = canonical_text(text).replace("\n", "\r\n")
+        if len(win_txt.encode("utf-8")) > MAX_CLIP_BYTES:
+            return False
+        raw = (win_txt + "\0").encode("utf-16-le")
+        hmem = _kernel32.GlobalAlloc(GMEM_MOVEABLE, len(raw))
+        if not hmem:
+            return False
+        ptr = _kernel32.GlobalLock(hmem)
+        if not ptr:
+            _kernel32.GlobalFree(hmem)
+            return False
+        ctypes.memmove(ptr, raw, len(raw))
+        _kernel32.GlobalUnlock(hmem)
+
+        if not _open_clipboard_retry():
+            _kernel32.GlobalFree(hmem)
+            return False
+        try:
+            _user32.EmptyClipboard()
+            if not _user32.SetClipboardData(CF_UNICODETEXT, hmem):
+                _kernel32.GlobalFree(hmem)
+                return False
+            # System owns hmem once SetClipboardData succeeds; never GlobalFree it.
+            return True
+        finally:
+            _user32.CloseClipboard()
+else:
+    def win_get_clip_seq() -> int:
+        return 0
+
+    def win_read_text():
+        return None
+
+    def win_write_text(text: str) -> bool:
+        return False
+
+
+# --- Physical-NIC Forwarding Helpers -----------------------------------------
+
+def pick_physical_bind_ip(target_ip_str: str):
+    try:
+        target = ipaddress.ip_address(target_ip_str)
+    except ValueError:
+        return None
+    target_24 = ipaddress.ip_network(f"{target}/24", strict=False)
+    addrs = []
+    for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+        ip_s = info[4][0]
+        if ip_s not in addrs:
+            addrs.append(ip_s)
+    candidates = [
+        ip_s for ip_s in addrs
+        if not ip_s.startswith(EXCLUDED_PREFIXES)
+        and all(ipaddress.ip_address(ip_s) not in net for net in VIRTUAL_NETS)
+    ]
+    for ip_s in candidates:
+        if ipaddress.ip_network(f"{ip_s}/24", strict=False) == target_24:
+            return ip_s
+    return candidates[0] if candidates else None
+
+
+def configure_sock(sock: socket.socket):
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
+async def _connect_direct(remote_host: str, remote_port: int, bind_ip):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setblocking(False)
+    configure_sock(sock)
+    if bind_ip:
+        try:
+            sock.bind((bind_ip, 0))
+        except OSError:
+            pass
+    loop = asyncio.get_running_loop()
+    try:
+        await asyncio.wait_for(loop.sock_connect(sock, (remote_host, remote_port)), timeout=4.0)
+        return await asyncio.open_connection(sock=sock)
+    except Exception:
+        sock.close()
+        raise
+
+
+async def pipe_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    try:
+        while True:
+            chunk = await reader.read(65536)
+            if not chunk:
+                break
+            writer.write(chunk)
+            await writer.drain()
+    except Exception:
+        pass
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
+async def handle_conn(local_r, local_w, remote_host: str, remote_port: int, bind_ip):
+    local_sock = local_w.get_extra_info("socket")
+    if local_sock:
+        configure_sock(local_sock)
+    try:
+        rem_r, rem_w = await _connect_direct(remote_host, remote_port, bind_ip)
+    except Exception:
+        local_w.close()
+        return
+    await asyncio.gather(pipe_stream(local_r, rem_w), pipe_stream(rem_r, local_w))
+
+
+# --- Minimal RFC 6455 Client WebSocket for /ws/clip --------------------------
+
+def _encode_masked_frame(opcode: int, payload: bytes) -> bytes:
+    n = len(payload)
+    b0 = 0x80 | (opcode & 0x0F)
+    mask = os.urandom(4)
+    if n < 126:
+        hdr = bytes((b0, 0x80 | n))
+    elif n < 65536:
+        hdr = struct.pack("!BBH", b0, 0x80 | 126, n)
+    else:
+        hdr = struct.pack("!BBQ", b0, 0x80 | 127, n)
+    if n == 0:
+        return hdr + mask
+    if n <= 64:
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    else:
+        rep = (mask * ((n // 4) + 1))[:n]
+        masked = (int.from_bytes(payload, "big") ^ int.from_bytes(rep, "big")).to_bytes(n, "big")
+    return hdr + mask + masked
+
+
+async def ws_send_masked_text(writer: asyncio.StreamWriter, text: str):
+    writer.write(_encode_masked_frame(OP_TEXT, text.encode("utf-8")))
+    await writer.drain()
+
+
+async def ws_read_server_msg(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    fragments = []
+    msg_opcode = None
+    while True:
+        hdr = await reader.readexactly(2)
+        b0, b1 = hdr[0], hdr[1]
+        fin = bool(b0 & 0x80)
+        opcode = b0 & 0x0F
+        masked = bool(b1 & 0x80)
+        length = b1 & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", await reader.readexactly(2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", await reader.readexactly(8))[0]
+        if length > 8 * 1024 * 1024:
+            raise ValueError("WS frame too large")
+        mask_key = await reader.readexactly(4) if masked else None
+        raw = await reader.readexactly(length) if length else b""
+        payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(raw)) if masked else raw
+
+        if opcode == OP_PING:
+            writer.write(_encode_masked_frame(OP_PONG, payload))
+            await writer.drain()
+            continue
+        if opcode == OP_PONG:
+            continue
+        if opcode == OP_CLOSE:
+            return OP_CLOSE, b""
+
+        if opcode != OP_CONT:
+            msg_opcode = opcode
+            fragments = [payload]
+        else:
+            fragments.append(payload)
+        if fin:
+            return msg_opcode, b"".join(fragments)
+
+
+async def ws_connect_direct(remote_host: str, remote_port: int, bind_ip, path: str):
+    reader, writer = await _connect_direct(remote_host, remote_port, bind_ip)
+    key = base64.b64encode(os.urandom(16)).decode("ascii")
+    expected = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("ascii")).digest()).decode("ascii")
+    req = (
+        f"GET {path} HTTP/1.1\r\n"
+        f"Host: {remote_host}:{remote_port}\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n"
+    ).encode("ascii")
+    writer.write(req)
+    await writer.drain()
+    raw_hdr = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=4.0)
+    hdr_txt = raw_hdr.decode("latin1", "replace")
+    if "101 " not in hdr_txt.split("\r\n", 1)[0] or expected not in hdr_txt:
+        writer.close()
+        raise ConnectionError("WebSocket handshake rejected")
+    return reader, writer
+
+
+async def win_clipboard_sync_loop(remote_host: str, remote_port: int, bind_ip, token: str):
+    path = f"/ws/clip?token={quote(token)}" if token else "/ws/clip"
+    last_seq = win_get_clip_seq()
+    init_txt = await asyncio.to_thread(win_read_text)
+    last_hash = text_hash(init_txt) if init_txt else ""
+
+    while True:
+        writer = None
+        try:
+            reader, writer = await ws_connect_direct(remote_host, remote_port, bind_ip, path)
+            last_seq = win_get_clip_seq()
+
+            async def recv_loop():
+                nonlocal last_seq, last_hash
+                while True:
+                    opcode, payload = await ws_read_server_msg(reader, writer)
+                    if opcode == OP_CLOSE:
+                        break
+                    if opcode != OP_TEXT:
+                        continue
+                    msg = json.loads(payload.decode("utf-8", "replace"))
+                    if msg.get("type") == "clip_text":
+                        txt = msg.get("text", "")
+                        if txt:
+                            h = text_hash(txt)
+                            if h != last_hash:
+                                last_hash = h
+                                await asyncio.to_thread(win_write_text, txt)
+                                last_seq = win_get_clip_seq()
+
+            async def poll_loop():
+                nonlocal last_seq, last_hash
+                while True:
+                    await asyncio.sleep(0.15)
+                    seq = win_get_clip_seq()
+                    if seq != last_seq:
+                        last_seq = seq
+                        txt = await asyncio.to_thread(win_read_text)
+                        if txt:
+                            h = text_hash(txt)
+                            if h != last_hash:
+                                last_hash = h
+                                await ws_send_masked_text(
+                                    writer,
+                                    json.dumps({"t": "clip_set", "text": canonical_text(txt)}),
+                                )
+
+            t_recv = asyncio.create_task(recv_loop())
+            t_poll = asyncio.create_task(poll_loop())
+            done, pending = await asyncio.wait(
+                [t_recv, t_poll], return_when=asyncio.FIRST_COMPLETED
+            )
+            for t in pending:
+                t.cancel()
+        except asyncio.CancelledError:
+            if writer is not None:
+                writer.close()
+            raise
+        except Exception:
+            pass
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+        await asyncio.sleep(1.5)
+
+
+async def main():
+    if len(sys.argv) < 4:
+        print("Usage: lan_proxy.py <local_port> <remote_host> <remote_port> [token]", flush=True)
+        sys.exit(2)
+    local_port = int(sys.argv[1])
+    remote_host = sys.argv[2]
+    remote_port = int(sys.argv[3])
+    token = sys.argv[4].strip() if len(sys.argv) >= 5 else ""
+
+    target_ip = socket.gethostbyname(remote_host)
+    bind_ip = pick_physical_bind_ip(target_ip)
+
+    srv = await asyncio.start_server(
+        lambda r, w: handle_conn(r, w, target_ip, remote_port, bind_ip),
+        host="127.0.0.1",
+        port=local_port,
+    )
+    clip_task = None
+    if sys.platform == "win32":
+        clip_task = asyncio.create_task(
+            win_clipboard_sync_loop(target_ip, remote_port, bind_ip, token)
+        )
+    print(
+        f"lan_proxy listening 127.0.0.1:{local_port} -> {target_ip}:{remote_port} "
+        f"(bind={bind_ip}, win_clip={'on' if clip_task else 'off'})",
+        flush=True,
+    )
+    try:
+        async with srv:
+            await srv.serve_forever()
+    finally:
+        if clip_task is not None:
+            clip_task.cancel()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
