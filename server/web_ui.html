@@ -378,7 +378,36 @@ function handleJpegTilesPacket(buf, u8, dv) {
 
 // --- Dual WebSocket Connection Managers --------------------------------------
 
+let videoReconnectTimer = 0;
+let videoRetryMs = 350;
+let videoPingTimer = 0;
+let videoLastRx = 0;
+
+function scheduleVideoReconnect() {
+  if (videoReconnectTimer) return;
+  const delay = videoRetryMs;
+  videoRetryMs = Math.min(2500, Math.round(videoRetryMs * 1.7));
+  videoReconnectTimer = setTimeout(() => {
+    videoReconnectTimer = 0;
+    connectVideo();
+  }, delay);
+}
+
 function connectVideo() {
+  if (videoReconnectTimer) {
+    clearTimeout(videoReconnectTimer);
+    videoReconnectTimer = 0;
+  }
+  if (videoPingTimer) {
+    clearInterval(videoPingTimer);
+    videoPingTimer = 0;
+  }
+  const prev = videoWs;
+  if (prev && (prev.readyState === WebSocket.OPEN || prev.readyState === WebSocket.CONNECTING)) {
+    videoWs = null;
+    try { prev.close(); } catch (_) {}
+  }
+
   const prefMode = hasWebCodecs ? currentState.mode : 'jpeg';
   const sep = querySuffix ? '&' : '?';
   const url = `${wsProto}${location.host}/ws/video${querySuffix}${sep}mode=${prefMode}`;
@@ -388,14 +417,28 @@ function connectVideo() {
   waitingKey = true;
 
   ws.onopen = () => {
+    if (videoWs !== ws) { try { ws.close(); } catch (_) {} return; }
+    videoRetryMs = 350;
+    videoLastRx = performance.now();
     statEl.textContent = '已连接';
     statEl.className = 'badge ok';
+    videoPingTimer = setInterval(() => {
+      if (videoWs !== ws || ws.readyState !== WebSocket.OPEN) return;
+      if (!document.hidden && performance.now() - videoLastRx > 18000) {
+        try { ws.close(); } catch (_) {}
+        return;
+      }
+      try { ws.send('{"cmd":"ping"}'); } catch (_) {}
+    }, 5000);
   };
 
   ws.onmessage = (ev) => {
+    if (videoWs !== ws) return;
+    videoLastRx = performance.now();
     if (typeof ev.data === 'string') {
       try {
         const msg = JSON.parse(ev.data);
+        if (msg.type === 'pong') return;
         if (msg.type === 'info') updateButtons(msg);
       } catch (_) {}
       return;
@@ -412,11 +455,18 @@ function connectVideo() {
   };
 
   ws.onclose = () => {
+    if (videoWs !== ws) return;
+    if (videoPingTimer) {
+      clearInterval(videoPingTimer);
+      videoPingTimer = 0;
+    }
     statEl.textContent = '重连中...';
     statEl.className = 'badge warn';
-    setTimeout(connectVideo, 350);
+    scheduleVideoReconnect();
   };
-  ws.onerror = () => ws.close();
+  ws.onerror = () => {
+    if (videoWs === ws) { try { ws.close(); } catch (_) {} }
+  };
 }
 
 function toggleClipPanel() {
@@ -519,16 +569,62 @@ function b64ToBlob(b64, mime) {
   return new Blob([bytes], { type: mime });
 }
 
+let ctlReconnectTimer = 0;
+let ctlRetryMs = 350;
+let ctlPingTimer = 0;
+let ctlLastRx = 0;
+
+function scheduleCtlReconnect() {
+  if (ctlReconnectTimer) return;
+  const delay = ctlRetryMs;
+  ctlRetryMs = Math.min(2500, Math.round(ctlRetryMs * 1.7));
+  ctlReconnectTimer = setTimeout(() => {
+    ctlReconnectTimer = 0;
+    connectControl();
+  }, delay);
+}
+
 function connectControl() {
+  if (ctlReconnectTimer) {
+    clearTimeout(ctlReconnectTimer);
+    ctlReconnectTimer = 0;
+  }
+  if (ctlPingTimer) {
+    clearInterval(ctlPingTimer);
+    ctlPingTimer = 0;
+  }
+  const prev = ctlWs;
+  if (prev && (prev.readyState === WebSocket.OPEN || prev.readyState === WebSocket.CONNECTING)) {
+    ctlWs = null;
+    try { prev.close(); } catch (_) {}
+  }
+
   const url = `${wsProto}${location.host}/ws/ctl${querySuffix}`;
   const ws = new WebSocket(url);
   ws.binaryType = 'arraybuffer';
   ctlWs = ws;
 
+  ws.onopen = () => {
+    if (ctlWs !== ws) { try { ws.close(); } catch (_) {} return; }
+    ctlRetryMs = 350;
+    ctlLastRx = performance.now();
+    ctlPingTimer = setInterval(() => {
+      if (ctlWs !== ws || ws.readyState !== WebSocket.OPEN) return;
+      if (!document.hidden && performance.now() - ctlLastRx > 18000) {
+        try { ws.close(); } catch (_) {}
+        return;
+      }
+      try { ws.send('{"t":"ping"}'); } catch (_) {}
+    }, 5000);
+  };
+
   ws.onmessage = async (ev) => {
+    if (ctlWs !== ws) return;
+    ctlLastRx = performance.now();
     if (typeof ev.data !== 'string') return;
     try {
       const msg = JSON.parse(ev.data);
+      if (msg.type === 'pong') return;
       if (msg.type === 'cursor_shape' && msg.b64) {
         // 0.0ms native OS hardware cursor with exact remote XFixes hotspot!
         if (msg.w <= 128 && msg.h <= 128) {
@@ -557,9 +653,36 @@ function connectControl() {
     } catch (_) {}
   };
 
-  ws.onclose = () => setTimeout(connectControl, 350);
-  ws.onerror = () => ws.close();
+  ws.onclose = () => {
+    if (ctlWs !== ws) return;
+    if (ctlPingTimer) {
+      clearInterval(ctlPingTimer);
+      ctlPingTimer = 0;
+    }
+    scheduleCtlReconnect();
+  };
+  ws.onerror = () => {
+    if (ctlWs === ws) { try { ws.close(); } catch (_) {} }
+  };
 }
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    const now = performance.now();
+    videoLastRx = now;
+    ctlLastRx = now;
+    if (videoWs && videoWs.readyState === WebSocket.OPEN) {
+      requestPLI();
+    } else if (!videoWs || videoWs.readyState === WebSocket.CLOSED) {
+      videoRetryMs = 350;
+      connectVideo();
+    }
+    if (!ctlWs || ctlWs.readyState === WebSocket.CLOSED) {
+      ctlRetryMs = 350;
+      connectControl();
+    }
+  }
+});
 
 connectVideo();
 connectControl();

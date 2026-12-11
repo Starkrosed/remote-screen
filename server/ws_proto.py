@@ -45,13 +45,21 @@ def _unmask(data: bytes, mask: bytes) -> bytes:
     return (int.from_bytes(data, "big") ^ int.from_bytes(rep, "big")).to_bytes(n, "big")
 
 
-async def read_ws_message(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+async def read_ws_message(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    send_fn=None,
+    idle_timeout: float | None = None,
+):
     """Read a complete WebSocket message (handling Ping/Pong and continuations)."""
     fragments = []
     msg_opcode = None
 
     while True:
-        hdr = await reader.readexactly(2)
+        if idle_timeout is not None:
+            hdr = await asyncio.wait_for(reader.readexactly(2), timeout=idle_timeout)
+        else:
+            hdr = await reader.readexactly(2)
         b0, b1 = hdr[0], hdr[1]
         fin = bool(b0 & 0x80)
         opcode = b0 & 0x0F
@@ -70,15 +78,23 @@ async def read_ws_message(reader: asyncio.StreamReader, writer: asyncio.StreamWr
         payload = _unmask(raw, mask_key) if masked else raw
 
         if opcode == OP_PING:
-            writer.write(encode_ws_frame(OP_PONG, payload))
-            await writer.drain()
+            frame = encode_ws_frame(OP_PONG, payload)
+            if send_fn is not None:
+                await send_fn(frame)
+            else:
+                writer.write(frame)
+                await writer.drain()
             continue
         if opcode == OP_PONG:
             continue
         if opcode == OP_CLOSE:
+            frame = encode_ws_frame(OP_CLOSE, b"")
             try:
-                writer.write(encode_ws_frame(OP_CLOSE, b""))
-                await writer.drain()
+                if send_fn is not None:
+                    await send_fn(frame)
+                else:
+                    writer.write(frame)
+                    await writer.drain()
             except Exception:
                 pass
             return OP_CLOSE, b""

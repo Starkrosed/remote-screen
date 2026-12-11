@@ -350,6 +350,8 @@ class VaapiH264Streamer:
         self.pipe = None
         self.enc = None
         self.sink = None
+        self.bus = None
+        self._empty_pulls = 0
         self.encoder_elem_name = self._pick_encoder_element()
         if not self.encoder_elem_name:
             raise RuntimeError("No VA-API H.264 encoder element found")
@@ -395,11 +397,13 @@ class VaapiH264Streamer:
             f"! {enc_str} "
             f"! h264parse config-interval=-1 "
             f"! video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au "
-            f"! appsink name=sink emit-signals=true sync=false max-buffers=8 drop=false"
+            f"! appsink name=sink emit-signals=false sync=false max-buffers=4 drop=false"
         )
         self.pipe = Gst.parse_launch(pipe_desc)
         self.enc = self.pipe.get_by_name("enc")
         self.sink = self.pipe.get_by_name("sink")
+        self.bus = self.pipe.get_bus()
+        self._empty_pulls = 0
         ret = self.pipe.set_state(Gst.State.PLAYING)
         if ret == Gst.StateChangeReturn.FAILURE:
             self._stop_unlocked()
@@ -445,11 +449,34 @@ class VaapiH264Streamer:
         """Pull next H.264 access unit: returns (bytes, is_keyframe) or (None, False)."""
         with self.lock:
             sink = self.sink
+            bus = self.bus
         if sink is None:
             return None, False
+
+        # Check GStreamer bus for fatal errors or EOS and self-heal pipeline
+        if bus is not None:
+            msg = bus.pop_filtered(Gst.MessageType.ERROR | Gst.MessageType.EOS)
+            if msg is not None:
+                print(f"vaapi pipeline bus event ({msg.type}), rebuilding...", flush=True)
+                with self.lock:
+                    try:
+                        self._build_pipeline()
+                    except Exception as exc:
+                        print(f"vaapi pipeline rebuild failed: {exc}", flush=True)
+                return None, False
+
         sample = sink.emit("try-pull-sample", int(timeout_ms * 1_000_000))
         if not sample:
+            self._empty_pulls += 1
+            if self._empty_pulls >= 30:
+                print("vaapi pipeline stalled (~2.5s no frames), rebuilding...", flush=True)
+                with self.lock:
+                    try:
+                        self._build_pipeline()
+                    except Exception as exc:
+                        print(f"vaapi pipeline stall rebuild failed: {exc}", flush=True)
             return None, False
+        self._empty_pulls = 0
         buf = sample.get_buffer()
         flags = buf.get_flags()
         ok, mapinfo = buf.map(Gst.MapFlags.READ)
@@ -471,6 +498,8 @@ class VaapiH264Streamer:
             self.pipe = None
             self.enc = None
             self.sink = None
+            self.bus = None
+            self._empty_pulls = 0
 
     def close(self):
         with self.lock:

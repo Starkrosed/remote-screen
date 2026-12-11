@@ -181,11 +181,17 @@ def pick_physical_bind_ip(target_ip_str: str):
 def configure_sock(sock: socket.socket):
     try:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    except OSError:
+    except (OSError, AttributeError):
+        pass
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "SIO_KEEPALIVE_VALS") and hasattr(sock, "ioctl"):
+            sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 10000, 2000))
+    except (OSError, AttributeError):
         pass
 
 
-async def _connect_direct(remote_host: str, remote_port: int, bind_ip):
+async def _try_connect_once(remote_host: str, remote_port: int, bind_ip):
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setblocking(False)
     configure_sock(sock)
@@ -203,6 +209,22 @@ async def _connect_direct(remote_host: str, remote_port: int, bind_ip):
         raise
 
 
+async def _connect_direct(remote_host: str, remote_port: int, bind_ip):
+    try:
+        return await _try_connect_once(remote_host, remote_port, bind_ip)
+    except Exception:
+        # Refresh physical NIC bind IP (e.g. after Wi-Fi reconnect/IP change), then fallback unbound
+        fresh_ip = pick_physical_bind_ip(remote_host)
+        if fresh_ip and fresh_ip != bind_ip:
+            try:
+                return await _try_connect_once(remote_host, remote_port, fresh_ip)
+            except Exception:
+                pass
+        if bind_ip:
+            return await _try_connect_once(remote_host, remote_port, None)
+        raise
+
+
 async def pipe_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
     try:
         while True:
@@ -213,11 +235,6 @@ async def pipe_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
             await writer.drain()
     except Exception:
         pass
-    finally:
-        try:
-            writer.close()
-        except Exception:
-            pass
 
 
 async def handle_conn(local_r, local_w, remote_host: str, remote_port: int, bind_ip):
@@ -227,9 +244,24 @@ async def handle_conn(local_r, local_w, remote_host: str, remote_port: int, bind
     try:
         rem_r, rem_w = await _connect_direct(remote_host, remote_port, bind_ip)
     except Exception:
-        local_w.close()
+        try:
+            local_w.close()
+        except Exception:
+            pass
         return
-    await asyncio.gather(pipe_stream(local_r, rem_w), pipe_stream(rem_r, local_w))
+    t1 = asyncio.create_task(pipe_stream(local_r, rem_w))
+    t2 = asyncio.create_task(pipe_stream(rem_r, local_w))
+    try:
+        done, pending = await asyncio.wait([t1, t2], return_when=asyncio.FIRST_COMPLETED)
+        for p in pending:
+            p.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+    finally:
+        for w in (local_w, rem_w):
+            try:
+                w.close()
+            except Exception:
+                pass
 
 
 # --- Minimal RFC 6455 Client WebSocket for /ws/clip --------------------------
@@ -330,16 +362,25 @@ async def win_clipboard_sync_loop(remote_host: str, remote_port: int, bind_ip, t
         try:
             reader, writer = await ws_connect_direct(remote_host, remote_port, bind_ip, path)
             last_seq = win_get_clip_seq()
+            wlock = asyncio.Lock()
+
+            async def send_text_locked(s: str):
+                async with wlock:
+                    await ws_send_masked_text(writer, s)
 
             async def recv_loop():
                 nonlocal last_seq, last_hash
                 while True:
-                    opcode, payload = await ws_read_server_msg(reader, writer)
+                    opcode, payload = await asyncio.wait_for(
+                        ws_read_server_msg(reader, writer), timeout=30.0
+                    )
                     if opcode == OP_CLOSE:
                         break
                     if opcode != OP_TEXT:
                         continue
                     msg = json.loads(payload.decode("utf-8", "replace"))
+                    if msg.get("type") == "pong":
+                        continue
                     if msg.get("type") == "clip_text":
                         txt = msg.get("text", "")
                         if txt:
@@ -351,8 +392,13 @@ async def win_clipboard_sync_loop(remote_host: str, remote_port: int, bind_ip, t
 
             async def poll_loop():
                 nonlocal last_seq, last_hash
+                last_ping = time.monotonic()
                 while True:
                     await asyncio.sleep(0.15)
+                    now = time.monotonic()
+                    if now - last_ping >= 10.0:
+                        last_ping = now
+                        await send_text_locked('{"t":"ping"}')
                     seq = win_get_clip_seq()
                     if seq != last_seq:
                         last_seq = seq
@@ -361,9 +407,8 @@ async def win_clipboard_sync_loop(remote_host: str, remote_port: int, bind_ip, t
                             h = text_hash(txt)
                             if h != last_hash:
                                 last_hash = h
-                                await ws_send_masked_text(
-                                    writer,
-                                    json.dumps({"t": "clip_set", "text": canonical_text(txt)}),
+                                await send_text_locked(
+                                    json.dumps({"t": "clip_set", "text": canonical_text(txt)})
                                 )
 
             t_recv = asyncio.create_task(recv_loop())
@@ -373,6 +418,7 @@ async def win_clipboard_sync_loop(remote_host: str, remote_port: int, bind_ip, t
             )
             for t in pending:
                 t.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
         except asyncio.CancelledError:
             if writer is not None:
                 writer.close()

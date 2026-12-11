@@ -133,17 +133,23 @@ class ServerState:
             "clipboard": self.clipboard.available,
         }
 
-    async def send_ws_frame_locked(self, writer: asyncio.StreamWriter, frame: bytes) -> bool:
+    async def send_ws_frame_locked(self, writer: asyncio.StreamWriter, frame: bytes, timeout: float = 2.5) -> bool:
         lock = self._writer_locks.get(writer)
         if lock is None:
             lock = asyncio.Lock()
             self._writer_locks[writer] = lock
         async with lock:
             try:
+                if writer.is_closing():
+                    return False
                 writer.write(frame)
-                await writer.drain()
+                await asyncio.wait_for(writer.drain(), timeout=timeout)
                 return True
             except Exception:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
                 return False
 
     async def broadcast_clipboard(self, kind: str, data, exclude_writer=None):
@@ -214,6 +220,7 @@ class VideoClient:
         self.writer = writer
         self.sent_seq = 0
         self.acked_seq = 0
+        self.last_send_t = time.monotonic()
         self.needs_keyframe = True
         self.needs_full_tile = True
         self.closed = False
@@ -234,118 +241,157 @@ class VideoClient:
         if not self.closed:
             self.ctrl_queue.append(raw_ws_frame)
 
+    def close(self):
+        self.closed = True
+        self.ack_event.set()
+        try:
+            self.writer.close()
+        except Exception:
+            pass
+
 
 async def video_broadcast_loop(state: ServerState):
     """Single producer loop driving either VA-API H.264 or MIT-SHM TurboJPEG strips."""
     last_tick = 0.0
     while state.running:
-        if not state.video_clients:
-            state.stop_h264_if_unused()
-            await asyncio.sleep(0.05)
-            continue
-
-        # Flush any pending info messages
-        for vc in list(state.video_clients):
-            while vc.ctrl_queue and not vc.closed:
-                try:
-                    vc.writer.write(vc.ctrl_queue.pop(0))
-                    await vc.writer.drain()
-                except Exception:
-                    vc.closed = True
-
-        # Backpressure check: wait if all active clients already have >= 2 unacked frames
-        ready_clients = [c for c in state.video_clients if not c.closed and c.in_flight < 2]
-        if not ready_clients:
-            # Wait briefly for any client ACK (max 25 ms) so we never build TCP bufferbloat
-            evs = [c.ack_event for c in state.video_clients if not c.closed]
-            if evs:
-                for e in evs:
-                    e.clear()
-                done, pending = await asyncio.wait(
-                    [asyncio.create_task(e.wait()) for e in evs],
-                    timeout=0.025,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                for p in pending:
-                    p.cancel()
-            else:
-                await asyncio.sleep(0.01)
-            continue
-
-        if state.mode == "h264" and state.hw_h264_ok:
-            h264 = state.ensure_h264()
-            if any(c.needs_keyframe for c in state.video_clients if not c.closed):
-                await asyncio.to_thread(h264.request_keyframe)
-
-            t0 = time.perf_counter()
-            au, is_key = await asyncio.to_thread(h264.pull_au, 80)
-            if not au:
-                await asyncio.sleep(0.002)
+        try:
+            if not state.video_clients:
+                state.stop_h264_if_unused()
+                await asyncio.sleep(0.05)
                 continue
-            cap_ms = (time.perf_counter() - t0) * 1000.0
-            state.record_frame(len(au), cap_ms)
 
-            # In H.264 mode, every client on the active reference chain must receive
-            # consecutive P-frames; if a slow client must skip a P-frame, mark it as
-            # needing a fresh IDR keyframe so it never renders corruption.
-            any_skipped = False
+            # Flush any pending info messages (synchronized via per-writer lock)
             for vc in list(state.video_clients):
-                if vc.closed:
-                    continue
-                if vc.needs_keyframe and not is_key:
-                    continue
-                if vc.in_flight >= 3 and not is_key:
+                while vc.ctrl_queue and not vc.closed:
+                    ok = await state.send_ws_frame_locked(vc.writer, vc.ctrl_queue.pop(0), timeout=2.5)
+                    if not ok:
+                        vc.close()
+                        state.video_clients.discard(vc)
+                        state._writer_locks.pop(vc.writer, None)
+                        state.stats["clients"] = len(state.video_clients)
+                        break
+
+            # Prevent in_flight backpressure deadlock if an ACK was delayed/lost
+            now_m = time.monotonic()
+            for vc in list(state.video_clients):
+                if not vc.closed and vc.in_flight >= 2 and (now_m - vc.last_send_t) > 0.8:
+                    vc.acked_seq = vc.sent_seq
                     vc.needs_keyframe = True
-                    any_skipped = True
-                    continue
-                vc.sent_seq += 1
-                if is_key:
-                    vc.needs_keyframe = False
-                hdr = struct.pack("<BIB", 0x01, vc.sent_seq, 1 if is_key else 0)
-                try:
-                    vc.writer.write(encode_ws_frame(OP_BIN, hdr + au))
-                    await vc.writer.drain()
-                except Exception:
-                    vc.closed = True
-            if any_skipped:
-                await asyncio.to_thread(h264.request_keyframe)
-
-        else:
-            interval = 1.0 / max(10, state.fps)
-            now = time.perf_counter()
-            wait_s = (last_tick + interval) - now
-            if wait_s > 0.001:
-                await asyncio.sleep(wait_s)
-            last_tick = time.perf_counter()
-
-            force_full = any(c.needs_full_tile for c in ready_clients)
-            body, cap_ms, is_full = await asyncio.to_thread(
-                state.tile_streamer.next_packet, force_full, state.quality
-            )
-            if not body:
-                await asyncio.sleep(0.004)
-                continue
-            state.record_frame(len(body), cap_ms)
-
-            for vc in list(state.video_clients):
-                if vc.closed:
-                    continue
-                if vc.needs_full_tile and not is_full:
-                    continue
-                if vc.in_flight >= 2 and not is_full:
-                    # A skipped tile delta means next frame must be full refresh
                     vc.needs_full_tile = True
-                    state.tile_streamer.reset()
-                    continue
-                vc.sent_seq += 1
-                if is_full:
-                    vc.needs_full_tile = False
-                hdr = struct.pack("<BI", 0x02, vc.sent_seq)
+                    vc.ack_event.set()
+
+            # Backpressure check: wait if all active clients already have >= 2 unacked frames
+            ready_clients = [c for c in state.video_clients if not c.closed and c.in_flight < 2]
+            if not ready_clients:
+                evs = [c.ack_event for c in state.video_clients if not c.closed]
+                if evs:
+                    for e in evs:
+                        e.clear()
+                    done, pending = await asyncio.wait(
+                        [asyncio.create_task(e.wait()) for e in evs],
+                        timeout=0.025,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for p in pending:
+                        p.cancel()
+                else:
+                    await asyncio.sleep(0.01)
+                continue
+
+            if state.mode == "h264" and state.hw_h264_ok:
                 try:
-                    vc.writer.write(encode_ws_frame(OP_BIN, hdr + body))
-                    await vc.writer.drain()
-                except Exception:
-                    vc.closed = True
+                    h264 = state.ensure_h264()
+                except Exception as exc:
+                    print(f"ensure_h264 failed ({exc}), falling back to jpeg", flush=True)
+                    state.hw_h264_ok = False
+                    state.mode = "jpeg"
+                    state.stats["hw_h264"] = False
+                    state.stats["mode"] = "jpeg"
+                    await state.broadcast_info()
+                    continue
+
+                if any(c.needs_keyframe for c in state.video_clients if not c.closed):
+                    await asyncio.to_thread(h264.request_keyframe)
+
+                t0 = time.perf_counter()
+                au, is_key = await asyncio.to_thread(h264.pull_au, 80)
+                if not au:
+                    await asyncio.sleep(0.002)
+                    continue
+                cap_ms = (time.perf_counter() - t0) * 1000.0
+                state.record_frame(len(au), cap_ms)
+
+                # In H.264 mode, every client on the active reference chain must receive
+                # consecutive P-frames; if a slow client must skip a P-frame, mark it as
+                # needing a fresh IDR keyframe so it never renders corruption.
+                any_skipped = False
+                send_now = time.monotonic()
+                for vc in list(state.video_clients):
+                    if vc.closed:
+                        continue
+                    if vc.needs_keyframe and not is_key:
+                        continue
+                    if vc.in_flight >= 3 and not is_key:
+                        vc.needs_keyframe = True
+                        any_skipped = True
+                        continue
+                    vc.sent_seq += 1
+                    vc.last_send_t = send_now
+                    if is_key:
+                        vc.needs_keyframe = False
+                    hdr = struct.pack("<BIB", 0x01, vc.sent_seq, 1 if is_key else 0)
+                    ok = await state.send_ws_frame_locked(vc.writer, encode_ws_frame(OP_BIN, hdr + au), timeout=2.5)
+                    if not ok:
+                        vc.close()
+                        state.video_clients.discard(vc)
+                        state._writer_locks.pop(vc.writer, None)
+                        state.stats["clients"] = len(state.video_clients)
+                if any_skipped:
+                    await asyncio.to_thread(h264.request_keyframe)
+
+            else:
+                interval = 1.0 / max(10, state.fps)
+                now = time.perf_counter()
+                wait_s = (last_tick + interval) - now
+                if wait_s > 0.001:
+                    await asyncio.sleep(wait_s)
+                last_tick = time.perf_counter()
+
+                force_full = any(c.needs_full_tile for c in ready_clients)
+                body, cap_ms, is_full = await asyncio.to_thread(
+                    state.tile_streamer.next_packet, force_full, state.quality
+                )
+                if not body:
+                    await asyncio.sleep(0.004)
+                    continue
+                state.record_frame(len(body), cap_ms)
+
+                send_now = time.monotonic()
+                for vc in list(state.video_clients):
+                    if vc.closed:
+                        continue
+                    if vc.needs_full_tile and not is_full:
+                        continue
+                    if vc.in_flight >= 2 and not is_full:
+                        vc.needs_full_tile = True
+                        state.tile_streamer.reset()
+                        continue
+                    vc.sent_seq += 1
+                    vc.last_send_t = send_now
+                    if is_full:
+                        vc.needs_full_tile = False
+                    hdr = struct.pack("<BI", 0x02, vc.sent_seq)
+                    ok = await state.send_ws_frame_locked(vc.writer, encode_ws_frame(OP_BIN, hdr + body), timeout=2.5)
+                    if not ok:
+                        vc.close()
+                        state.video_clients.discard(vc)
+                        state._writer_locks.pop(vc.writer, None)
+                        state.stats["clients"] = len(state.video_clients)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"video_broadcast_loop error: {exc}", flush=True)
+            await asyncio.sleep(0.1)
 
 
 async def cursor_shape_loop(state: ServerState):
@@ -432,6 +478,15 @@ def _set_nodelay(writer: asyncio.StreamWriter):
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            if hasattr(socket, "TCP_KEEPIDLE"):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 10)
+            if hasattr(socket, "TCP_KEEPINTVL"):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 3)
+            if hasattr(socket, "TCP_KEEPCNT"):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+            if hasattr(socket, "TCP_USER_TIMEOUT"):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 15000)
         except OSError:
             pass
 
@@ -446,10 +501,11 @@ async def handle_ws_video(state: ServerState, reader: asyncio.StreamReader, writ
     state.video_clients.add(vc)
     state.stats["clients"] = len(state.video_clients)
     vc.enqueue_ctrl(encode_ws_frame(OP_TEXT, json.dumps(state.info_dict()).encode("utf-8")))
+    send_fn = lambda f: state.send_ws_frame_locked(writer, f)
 
     try:
         while state.running and not vc.closed:
-            opcode, payload = await read_ws_message(reader, writer)
+            opcode, payload = await read_ws_message(reader, writer, send_fn=send_fn, idle_timeout=75.0)
             if opcode == OP_CLOSE:
                 break
             if opcode == OP_BIN and len(payload) >= 5 and payload[0] == 0x81:
@@ -458,7 +514,11 @@ async def handle_ws_video(state: ServerState, reader: asyncio.StreamReader, writ
             elif opcode == OP_TEXT:
                 msg = json.loads(payload.decode("utf-8", "replace"))
                 cmd = msg.get("cmd")
-                if cmd == "pli":
+                if cmd == "ping":
+                    pong = encode_ws_frame(OP_TEXT, b'{"type":"pong"}')
+                    if not await state.send_ws_frame_locked(writer, pong):
+                        break
+                elif cmd == "pli":
                     vc.needs_keyframe = True
                     vc.needs_full_tile = True
                 elif cmd == "config":
@@ -470,8 +530,9 @@ async def handle_ws_video(state: ServerState, reader: asyncio.StreamReader, writ
     except Exception:
         pass
     finally:
-        vc.closed = True
+        vc.close()
         state.video_clients.discard(vc)
+        state._writer_locks.pop(writer, None)
         state.stats["clients"] = len(state.video_clients)
 
 
@@ -577,18 +638,23 @@ async def _handle_ctl_clipboard(state: ServerState, ev: dict, writer: asyncio.St
 
 async def handle_ws_ctl(state: ServerState, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
     state.ctl_clients.add(writer)
+    send_fn = lambda f: state.send_ws_frame_locked(writer, f)
     latest_cur = getattr(state, "_latest_cursor_frame", None)
     if latest_cur:
         await state.send_ws_frame_locked(writer, latest_cur)
     try:
         while state.running:
-            opcode, payload = await read_ws_message(reader, writer)
+            opcode, payload = await read_ws_message(reader, writer, send_fn=send_fn, idle_timeout=75.0)
             if opcode == OP_CLOSE:
                 break
             if opcode == OP_BIN:
                 _apply_binary_input(state.inj, payload)
             elif opcode == OP_TEXT:
                 ev = json.loads(payload.decode("utf-8", "replace"))
+                if ev.get("t") == "ping":
+                    if not await state.send_ws_frame_locked(writer, encode_ws_frame(OP_TEXT, b'{"type":"pong"}')):
+                        break
+                    continue
                 if not await _handle_ctl_clipboard(state, ev, writer):
                     if (
                         ev.get("t") == "key"
@@ -610,13 +676,18 @@ async def handle_ws_ctl(state: ServerState, reader: asyncio.StreamReader, writer
 
 async def handle_ws_clip(state: ServerState, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
     state.clip_clients.add(writer)
+    send_fn = lambda f: state.send_ws_frame_locked(writer, f)
     try:
         while state.running:
-            opcode, payload = await read_ws_message(reader, writer)
+            opcode, payload = await read_ws_message(reader, writer, send_fn=send_fn, idle_timeout=75.0)
             if opcode == OP_CLOSE:
                 break
             if opcode == OP_TEXT:
                 ev = json.loads(payload.decode("utf-8", "replace"))
+                if ev.get("t") == "ping":
+                    if not await state.send_ws_frame_locked(writer, encode_ws_frame(OP_TEXT, b'{"type":"pong"}')):
+                        break
+                    continue
                 if ev.get("t") == "clip_set":
                     text = ev.get("text", "")
                     if not isinstance(text, str):
