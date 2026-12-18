@@ -86,7 +86,7 @@ connect.bat *** 30       :: 连接备用主机，以 30 fps 启动
 - **引擎**：`H.264 硬件`（Intel QuickSync VA-API，低带宽高流畅度） / `JPEG 锐利文字`（MIT-SHM + TurboJPEG 4:4:4 脏分片，文字零色度压缩）
 - **帧率 / 画质**：`15 / 30 / 60 fps` 与 `流畅 / 均衡 / 原画`，均支持实时热切换不断流
 - **快捷按钮**：`全屏`、`终端`（发送 `Ctrl+Alt+T`）、`剪贴板`（手动收发面板与图片预览）、`休眠:5分`（一键切换 `5分 / 15分 / 关` 自动节能休眠）
-- **自动节能休眠 & 动态功耗**：无键鼠操作超过设定时长（默认 5 分钟）或浏览器标签页切到后台超过 3 秒后，服务端自动停止视频编码与推流（前端弹出休眠遮罩，移动鼠标/按键/点击即刻唤醒）；若已在 Linux 主机执行新版 `ops/tune-minipc-perf.sh`，还会同步将 Intel N150 硬件功率在「活跃 25W 满血」与「闲置 6W / `powersave` / GPU 最低频」之间全自动无感切换。
+- **自动静默休眠**：无键鼠操作超过设定时长（默认 5 分钟）或浏览器标签页切到后台超过 3 秒后，服务端自动停止视频编码与推流（前端弹出休眠遮罩，移动鼠标/按键/点击即刻唤醒）。
 
 ### 2. 双向剪贴板共享
 - **文本自动同步**：只要本地 `lan-proxy` 在运行，Windows 与 Linux 之间复制的文本会自动后台互通（哪怕浏览器未聚焦）。
@@ -114,6 +114,6 @@ sh install.sh             # 环境依赖与 X11 会话自检
 ### 一次性硬件调优脚本（`ops/`）
 适用于无显示器 Intel N150 迷你主机（仅在新机器初始化时按需手动上传以 `sudo` 执行）：
 - `ops/enable-gpu-display.sh`：配置 1920×1080@60Hz 虚拟 HDMI EDID，启用 Intel i915 硬件加速 Xorg（替代纯 CPU dummy 驱动）。
-- `ops/tune-minipc-perf.sh`：安装动态功耗切换助手（`/usr/local/sbin/minipc-power-mode.sh`）与 Wi-Fi 防休眠，使 `screen_server.py` 在活跃时自动切换满血 25W / 3.6GHz / GPU 600~1000MHz，休眠、切后台或无连接时自动降至最低功耗（6W PL1 / `powersave` / `EPP=power` / GPU 最低频）。
+- `ops/tune-minipc-perf.sh`：常驻解锁持续功耗墙（PL1=25W、PL2=25W）、CPU `performance` 模式（`min_perf_pct=100`）、GPU 600~1000MHz 并关闭 Wi-Fi 节能。
 
 > **注意**：服务端依赖 **X11** 桌面会话（Wayland 无法抓取全屏画面）。

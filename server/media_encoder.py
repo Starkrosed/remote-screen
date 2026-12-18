@@ -436,16 +436,17 @@ class VaapiH264Streamer:
         self._stop_unlocked()
         qpi, qpp = self.QUALITY_QP.get(self.quality_preset, (22, 25))
         fps = max(5, min(60, int(self.fps)))
+        key_int = min(1024, fps * 30)
         if self.encoder_elem_name in ("vah264lpenc", "vah264enc"):
             enc_str = (
                 f"vapostproc ! {self.encoder_elem_name} name=enc "
                 f"target-usage=7 rate-control=cqp qpi={qpi} qpp={qpp} "
-                f"key-int-max={fps * 30} b-frames=0 ref-frames=1"
+                f"key-int-max={key_int} b-frames=0 ref-frames=1"
             )
         else:
             enc_str = (
                 f"vaapipostproc ! vaapih264enc name=enc "
-                f"rate-control=cqp init-qp={qpi} keyframe-period={fps * 30} max-bframes=0 refs=1"
+                f"rate-control=cqp init-qp={qpi} keyframe-period={key_int} max-bframes=0 refs=1"
             )
 
         # Leaky queue BEFORE the H.264 encoder ensures raw frames drop safely if
