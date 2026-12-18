@@ -21,16 +21,17 @@ def make_accept_key(sec_key: str) -> str:
     return base64.b64encode(digest).decode("ascii")
 
 
-def encode_ws_frame(opcode: int, payload: bytes) -> bytes:
-    n = len(payload)
+def encode_ws_header(opcode: int, payload_len: int) -> bytes:
     b0 = 0x80 | (opcode & 0x0F)
-    if n < 126:
-        header = bytes((b0, n))
-    elif n < 65536:
-        header = struct.pack("!BBH", b0, 126, n)
-    else:
-        header = struct.pack("!BBQ", b0, 127, n)
-    return header + payload
+    if payload_len < 126:
+        return bytes((b0, payload_len))
+    if payload_len < 65536:
+        return struct.pack("!BBH", b0, 126, payload_len)
+    return struct.pack("!BBQ", b0, 127, payload_len)
+
+
+def encode_ws_frame(opcode: int, payload: bytes) -> bytes:
+    return encode_ws_header(opcode, len(payload)) + payload
 
 
 def _unmask(data: bytes, mask: bytes) -> bytes:
@@ -55,11 +56,13 @@ async def read_ws_message(
     fragments = []
     msg_opcode = None
 
-    while True:
+    async def _read_exact(n: int) -> bytes:
         if idle_timeout is not None:
-            hdr = await asyncio.wait_for(reader.readexactly(2), timeout=idle_timeout)
-        else:
-            hdr = await reader.readexactly(2)
+            return await asyncio.wait_for(reader.readexactly(n), timeout=idle_timeout)
+        return await reader.readexactly(n)
+
+    while True:
+        hdr = await _read_exact(2)
         b0, b1 = hdr[0], hdr[1]
         fin = bool(b0 & 0x80)
         opcode = b0 & 0x0F
@@ -67,14 +70,14 @@ async def read_ws_message(
         length = b1 & 0x7F
 
         if length == 126:
-            length = struct.unpack("!H", await reader.readexactly(2))[0]
+            length = struct.unpack("!H", await _read_exact(2))[0]
         elif length == 127:
-            length = struct.unpack("!Q", await reader.readexactly(8))[0]
+            length = struct.unpack("!Q", await _read_exact(8))[0]
         if length > 16 * 1024 * 1024:
             raise ValueError("WebSocket frame too large")
 
-        mask_key = await reader.readexactly(4) if masked else None
-        raw = await reader.readexactly(length) if length else b""
+        mask_key = await _read_exact(4) if masked else None
+        raw = await _read_exact(length) if length else b""
         payload = _unmask(raw, mask_key) if masked else raw
 
         if opcode == OP_PING:

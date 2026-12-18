@@ -10,6 +10,7 @@ Environment=SSH_SCREEN_BIND=0.0.0.0
 Environment=SSH_SCREEN_PORT=8000
 Environment=SSH_SCREEN_FPS=30
 Environment=SSH_SCREEN_QUALITY_PRESET=balanced
+Environment=SSH_SCREEN_IDLE_SLEEP=300
 # The server auto-detects the display and Xauthority; uncomment to pin them:
 #Environment=SSH_SCREEN_DISPLAY=:0
 #Environment=SSH_SCREEN_XAUTHORITY=%t/gdm/Xauthority

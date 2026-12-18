@@ -34,6 +34,11 @@ OP_PING = 0x9
 OP_PONG = 0xA
 
 
+def log(msg: str):
+    ts = time.strftime("%H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
 def canonical_text(s: str) -> str:
     return s.replace("\r\n", "\n")
 
@@ -184,6 +189,11 @@ def configure_sock(sock: socket.socket):
     except (OSError, AttributeError):
         pass
     try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
+    except (OSError, AttributeError):
+        pass
+    try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         if hasattr(socket, "SIO_KEEPALIVE_VALS") and hasattr(sock, "ioctl"):
             sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 10000, 2000))
@@ -209,23 +219,30 @@ async def _try_connect_once(remote_host: str, remote_port: int, bind_ip):
         raise
 
 
-async def _connect_direct(remote_host: str, remote_port: int, bind_ip):
+async def _connect_direct(remote_host: str, remote_port: int, bind_state: dict):
+    bind_ip = bind_state.get("ip")
     try:
         return await _try_connect_once(remote_host, remote_port, bind_ip)
     except Exception:
-        # Refresh physical NIC bind IP (e.g. after Wi-Fi reconnect/IP change), then fallback unbound
+        # Refresh physical NIC bind IP (e.g. after Wi-Fi reconnect/IP change), persist it, then fallback unbound
         fresh_ip = pick_physical_bind_ip(remote_host)
         if fresh_ip and fresh_ip != bind_ip:
             try:
-                return await _try_connect_once(remote_host, remote_port, fresh_ip)
+                conn = await _try_connect_once(remote_host, remote_port, fresh_ip)
+                bind_state["ip"] = fresh_ip
+                log(f"physical NIC bind IP updated -> {fresh_ip}")
+                return conn
             except Exception:
                 pass
         if bind_ip:
-            return await _try_connect_once(remote_host, remote_port, None)
+            conn = await _try_connect_once(remote_host, remote_port, None)
+            bind_state["ip"] = None
+            log("physical NIC bind failed; switched to OS default route")
+            return conn
         raise
 
 
-async def pipe_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+async def pipe_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, err_out: list):
     try:
         while True:
             chunk = await reader.read(65536)
@@ -233,29 +250,40 @@ async def pipe_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
                 break
             writer.write(chunk)
             await writer.drain()
-    except Exception:
-        pass
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        err_out.append(f"{type(exc).__name__}: {exc}")
 
 
-async def handle_conn(local_r, local_w, remote_host: str, remote_port: int, bind_ip):
+async def handle_conn(local_r, local_w, remote_host: str, remote_port: int, bind_state: dict):
     local_sock = local_w.get_extra_info("socket")
     if local_sock:
         configure_sock(local_sock)
+    t_start = time.monotonic()
     try:
-        rem_r, rem_w = await _connect_direct(remote_host, remote_port, bind_ip)
-    except Exception:
+        rem_r, rem_w = await _connect_direct(remote_host, remote_port, bind_state)
+    except Exception as exc:
+        log(f"direct connect to {remote_host}:{remote_port} failed: {type(exc).__name__}: {exc}")
         try:
             local_w.close()
         except Exception:
             pass
         return
-    t1 = asyncio.create_task(pipe_stream(local_r, rem_w))
-    t2 = asyncio.create_task(pipe_stream(rem_r, local_w))
+    err_up = []
+    err_dn = []
+    t1 = asyncio.create_task(pipe_stream(local_r, rem_w, err_up))
+    t2 = asyncio.create_task(pipe_stream(rem_r, local_w, err_dn))
     try:
         done, pending = await asyncio.wait([t1, t2], return_when=asyncio.FIRST_COMPLETED)
         for p in pending:
             p.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
+        dur = time.monotonic() - t_start
+        if dur >= 5.0 and (err_up or err_dn):
+            side = "local->remote" if t1 in done else "remote->local"
+            detail = (err_up or err_dn)[0]
+            log(f"tunnel closed ({side}) after {dur:.1f}s: {detail}")
     finally:
         for w in (local_w, rem_w):
             try:
@@ -329,8 +357,8 @@ async def ws_read_server_msg(reader: asyncio.StreamReader, writer: asyncio.Strea
             return msg_opcode, b"".join(fragments)
 
 
-async def ws_connect_direct(remote_host: str, remote_port: int, bind_ip, path: str):
-    reader, writer = await _connect_direct(remote_host, remote_port, bind_ip)
+async def ws_connect_direct(remote_host: str, remote_port: int, bind_state: dict, path: str):
+    reader, writer = await _connect_direct(remote_host, remote_port, bind_state)
     key = base64.b64encode(os.urandom(16)).decode("ascii")
     expected = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("ascii")).digest()).decode("ascii")
     req = (
@@ -351,16 +379,18 @@ async def ws_connect_direct(remote_host: str, remote_port: int, bind_ip, path: s
     return reader, writer
 
 
-async def win_clipboard_sync_loop(remote_host: str, remote_port: int, bind_ip, token: str):
+async def win_clipboard_sync_loop(remote_host: str, remote_port: int, bind_state: dict, token: str):
     path = f"/ws/clip?token={quote(token)}" if token else "/ws/clip"
     last_seq = win_get_clip_seq()
     init_txt = await asyncio.to_thread(win_read_text)
     last_hash = text_hash(init_txt) if init_txt else ""
+    was_connected = False
 
     while True:
         writer = None
         try:
-            reader, writer = await ws_connect_direct(remote_host, remote_port, bind_ip, path)
+            reader, writer = await ws_connect_direct(remote_host, remote_port, bind_state, path)
+            was_connected = True
             last_seq = win_get_clip_seq()
             wlock = asyncio.Lock()
 
@@ -419,12 +449,18 @@ async def win_clipboard_sync_loop(remote_host: str, remote_port: int, bind_ip, t
             for t in pending:
                 t.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
+            for t in done:
+                exc = t.exception()
+                if exc is not None:
+                    raise exc
         except asyncio.CancelledError:
             if writer is not None:
                 writer.close()
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            if was_connected:
+                log(f"win_clip disconnected ({type(exc).__name__}: {exc}), reconnecting...")
+                was_connected = False
         finally:
             if writer is not None:
                 try:
@@ -444,22 +480,21 @@ async def main():
     token = sys.argv[4].strip() if len(sys.argv) >= 5 else ""
 
     target_ip = socket.gethostbyname(remote_host)
-    bind_ip = pick_physical_bind_ip(target_ip)
+    bind_state = {"ip": pick_physical_bind_ip(target_ip)}
 
     srv = await asyncio.start_server(
-        lambda r, w: handle_conn(r, w, target_ip, remote_port, bind_ip),
+        lambda r, w: handle_conn(r, w, target_ip, remote_port, bind_state),
         host="127.0.0.1",
         port=local_port,
     )
     clip_task = None
     if sys.platform == "win32":
         clip_task = asyncio.create_task(
-            win_clipboard_sync_loop(target_ip, remote_port, bind_ip, token)
+            win_clipboard_sync_loop(target_ip, remote_port, bind_state, token)
         )
-    print(
+    log(
         f"lan_proxy listening 127.0.0.1:{local_port} -> {target_ip}:{remote_port} "
-        f"(bind={bind_ip}, win_clip={'on' if clip_task else 'off'})",
-        flush=True,
+        f"(bind={bind_state['ip']}, win_clip={'on' if clip_task else 'off'})"
     )
     try:
         async with srv:

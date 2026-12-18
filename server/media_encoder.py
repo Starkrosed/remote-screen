@@ -98,6 +98,8 @@ LIBC.shmdt.restype = c_int
 LIBC.shmdt.argtypes = [c_void_p]
 LIBC.shmctl.restype = c_int
 LIBC.shmctl.argtypes = [c_int, c_int, c_void_p]
+LIBC.memcmp.restype = c_int
+LIBC.memcmp.argtypes = [c_void_p, c_void_p, c_size_t]
 
 IPC_PRIVATE = 0
 IPC_CREAT = 0o1000
@@ -122,6 +124,7 @@ class ShmScreenGrabber:
         self.ximg = None
         self.buf_type = None
         self.shm_buf = None
+        self.size = 0
         self.stride = self.w * 4
         self._init_shm(scr)
 
@@ -159,17 +162,22 @@ class ShmScreenGrabber:
         # Mark segment for auto-removal once detached/exited so no SHM leaks occur
         LIBC.shmctl(shmid, IPC_RMID, None)
         self.ximg = ximg_ptr
+        self.size = size
         self.stride = ximg.bytes_per_line
         self.buf_type = (c_ubyte * size)
         self.shm_buf = self.buf_type.from_address(addr)
         self.shm_ok = True
 
+    def grab_shm(self) -> bool:
+        """Capture directly into the shared-memory buffer with zero Python copies."""
+        if not self.shm_ok:
+            return False
+        return bool(XEXT.XShmGetImage(self.dpy, self.root, self.ximg, 0, 0, ALL_PLANES))
+
     def grab_bytes(self):
         """Return (bytes_snapshot, addr_or_None, stride)."""
-        if self.shm_ok:
-            ok = XEXT.XShmGetImage(self.dpy, self.root, self.ximg, 0, 0, ALL_PLANES)
-            if ok:
-                return bytes(self.shm_buf), self.shminfo.shmaddr, self.stride
+        if self.shm_ok and self.grab_shm():
+            return bytes(self.shm_buf), self.shminfo.shmaddr, self.stride
         xi = X11.XGetImage(self.dpy, self.root, 0, 0, self.w, self.h, ALL_PLANES, ZPIXMAP)
         if not xi:
             raise RuntimeError("XGetImage failed")
@@ -244,11 +252,24 @@ class TurboJpegWrapper:
                 finally:
                     self.tj.tjFree(jpeg_ptr)
         # Fallback to Pillow
-        strip = raw_bytes[y0 * stride:(y0 + h) * stride]
+        if raw_bytes is not None:
+            strip = raw_bytes[y0 * stride:(y0 + h) * stride]
+        elif base_addr:
+            strip = ctypes.string_at(base_addr + y0 * stride, h * stride)
+        else:
+            raise RuntimeError("No source buffer for JPEG encoding")
         im = Image.frombytes("RGB", (w, h), strip, "raw", "BGRX", stride, 1)
         bio = io.BytesIO()
         im.save(bio, "JPEG", quality=int(quality), subsampling=0 if subsamp_444 else 2)
         return bio.getvalue()
+
+    def close(self):
+        if self.tj and self.handle:
+            try:
+                self.tj.tjDestroy(self.handle)
+            except Exception:
+                pass
+            self.handle = None
 
 
 class DirtyTileStreamer:
@@ -262,11 +283,15 @@ class DirtyTileStreamer:
         self.w = self.grabber.w
         self.h = self.grabber.h
         self.prev = None
+        self._prev_buf = (c_ubyte * self.grabber.size)() if (self.grabber.shm_ok and self.grabber.size > 0) else None
+        self._prev_addr = ctypes.addressof(self._prev_buf) if self._prev_buf is not None else 0
+        self._has_prev = False
         self.lock = threading.Lock()
 
     def reset(self):
         with self.lock:
             self.prev = None
+            self._has_prev = False
 
     def next_packet(self, force=False, quality_preset="balanced"):
         """Return (payload_bytes_or_None, capture_encode_ms, is_full)."""
@@ -279,21 +304,55 @@ class DirtyTileStreamer:
 
         t0 = time.perf_counter()
         with self.lock:
-            raw, base_addr, stride = self.grabber.grab_bytes()
             w, h = self.w, self.h
+            strip_h = (h + self.NUM_STRIPS - 1) // self.NUM_STRIPS
+
+            # Zero-allocation single-pass SHM path: compare each strip in-place via
+            # libc memcmp and only copy dirty strips into the persistent prev buffer.
+            if self._prev_buf is not None and self.grabber.grab_shm():
+                shm_addr = self.grabber.shminfo.shmaddr
+                stride = self.grabber.stride
+                use_prev = self._has_prev and not force
+                parts = []
+                total_strips = 0
+                for idx in range(self.NUM_STRIPS):
+                    y0 = idx * strip_h
+                    if y0 >= h:
+                        break
+                    total_strips += 1
+                    sh = min(strip_h, h - y0)
+                    o0 = y0 * stride
+                    nbytes = sh * stride
+                    if use_prev and LIBC.memcmp(shm_addr + o0, self._prev_addr + o0, nbytes) == 0:
+                        continue
+                    jpg = self.tj.encode_strip(None, shm_addr, stride, w, y0, sh, q, s444)
+                    ctypes.memmove(self._prev_addr + o0, shm_addr + o0, nbytes)
+                    parts.append(struct.pack("<HHI", y0, sh, len(jpg)) + jpg)
+
+                self._has_prev = True
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                if not parts:
+                    return None, dt_ms, False
+                is_full = (not use_prev) or (len(parts) == total_strips)
+                body = struct.pack("<HHH", w, h, len(parts)) + b"".join(parts)
+                return body, dt_ms, is_full
+
+            # Non-SHM XGetImage fallback path
+            raw, base_addr, stride = self.grabber.grab_bytes()
             prev = self.prev
             if not force and prev is not None and raw == prev:
                 return None, (time.perf_counter() - t0) * 1000.0, False
 
-            strip_h = (h + self.NUM_STRIPS - 1) // self.NUM_STRIPS
             raw_mv = memoryview(raw)
             prev_mv = memoryview(prev) if (prev is not None and not force) else None
 
             parts = []
+            total_strips = 0
             for idx in range(self.NUM_STRIPS):
                 y0 = idx * strip_h
                 if y0 >= h:
                     break
+                total_strips += 1
                 sh = min(strip_h, h - y0)
                 if prev_mv is not None:
                     o0 = y0 * stride
@@ -301,18 +360,19 @@ class DirtyTileStreamer:
                     if raw_mv[o0:o1] == prev_mv[o0:o1]:
                         continue
                 jpg = self.tj.encode_strip(raw, base_addr, stride, w, y0, sh, q, s444)
-                parts.append(struct.pack("<HH", y0, sh) + struct.pack("<I", len(jpg)) + jpg)
+                parts.append(struct.pack("<HHI", y0, sh, len(jpg)) + jpg)
 
             self.prev = raw
             dt_ms = (time.perf_counter() - t0) * 1000.0
             if not parts:
                 return None, dt_ms, False
-            is_full = prev_mv is None or len(parts) == self.NUM_STRIPS
+            is_full = prev_mv is None or len(parts) == total_strips
             body = struct.pack("<HHH", w, h, len(parts)) + b"".join(parts)
             return body, dt_ms, is_full
 
     def close(self):
         self.grabber.close()
+        self.tj.close()
 
 
 # --- Intel QuickSync VA-API H.264 Low-Power Streamer -------------------------
@@ -352,6 +412,7 @@ class VaapiH264Streamer:
         self.sink = None
         self.bus = None
         self._empty_pulls = 0
+        self._last_keyreq_t = 0.0
         self.encoder_elem_name = self._pick_encoder_element()
         if not self.encoder_elem_name:
             raise RuntimeError("No VA-API H.264 encoder element found")
@@ -379,17 +440,18 @@ class VaapiH264Streamer:
             enc_str = (
                 f"vapostproc ! {self.encoder_elem_name} name=enc "
                 f"target-usage=7 rate-control=cqp qpi={qpi} qpp={qpp} "
-                f"key-int-max={fps * 5} b-frames=0 ref-frames=1"
+                f"key-int-max={fps * 30} b-frames=0 ref-frames=1"
             )
         else:
             enc_str = (
                 f"vaapipostproc ! vaapih264enc name=enc "
-                f"rate-control=cqp init-qp={qpi} keyframe-period={fps * 5} max-bframes=0 refs=1"
+                f"rate-control=cqp init-qp={qpi} keyframe-period={fps * 30} max-bframes=0 refs=1"
             )
 
         # Leaky queue BEFORE the H.264 encoder ensures raw frames drop safely if
         # downstream slows down, while appsink drop=false keeps the encoded H.264
-        # DPB reference chain unbroken.
+        # DPB reference chain unbroken. max-buffers=2 minimizes queue latency and
+        # stale P-frame backlog on reconnect/PLI.
         pipe_desc = (
             f"ximagesrc display-name={self.display_name} use-damage=0 show-pointer=0 "
             f"! video/x-raw,framerate={fps}/1 "
@@ -397,13 +459,14 @@ class VaapiH264Streamer:
             f"! {enc_str} "
             f"! h264parse config-interval=-1 "
             f"! video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au "
-            f"! appsink name=sink emit-signals=false sync=false max-buffers=4 drop=false"
+            f"! appsink name=sink emit-signals=false sync=false max-buffers=2 drop=false"
         )
         self.pipe = Gst.parse_launch(pipe_desc)
         self.enc = self.pipe.get_by_name("enc")
         self.sink = self.pipe.get_by_name("sink")
         self.bus = self.pipe.get_bus()
         self._empty_pulls = 0
+        self._last_keyreq_t = time.monotonic()
         ret = self.pipe.set_state(Gst.State.PLAYING)
         if ret == Gst.StateChangeReturn.FAILURE:
             self._stop_unlocked()
@@ -441,9 +504,14 @@ class VaapiH264Streamer:
         except Exception:
             pass
 
-    def request_keyframe(self):
+    def request_keyframe(self, min_interval: float = 0.25) -> bool:
         with self.lock:
+            now = time.monotonic()
+            if min_interval > 0 and (now - self._last_keyreq_t) < min_interval:
+                return False
+            self._last_keyreq_t = now
             self._force_keyframe_unlocked()
+            return True
 
     def pull_au(self, timeout_ms=100):
         """Pull next H.264 access unit: returns (bytes, is_keyframe) or (None, False)."""

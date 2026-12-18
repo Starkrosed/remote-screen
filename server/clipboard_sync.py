@@ -132,6 +132,8 @@ class ClipboardManager:
         self._last_text_hash = ""
         self._last_img_hash = ""
         self._ime_lock = threading.Lock()
+        self._focus_lock = threading.Lock()
+        self._focus_dpy = None
         self._saved_clip = None
         self._restore_timer = None
         self._restore_gen = 0
@@ -210,6 +212,7 @@ class ClipboardManager:
         with self._lock:
             self._last_text = canon
             self._last_text_hash = h
+        proc = None
         try:
             proc = subprocess.Popen(
                 [self.xclip_path, "-selection", "clipboard", "-i"],
@@ -222,6 +225,12 @@ class ClipboardManager:
             proc.communicate(raw, timeout=2.0)
             return proc.returncode == 0
         except Exception:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
             return False
 
     def _write_png_raw(self, png_bytes: bytes) -> bool:
@@ -232,6 +241,7 @@ class ClipboardManager:
         h = bytes_hash(png_bytes)
         with self._lock:
             self._last_img_hash = h
+        proc = None
         try:
             proc = subprocess.Popen(
                 [self.xclip_path, "-selection", "clipboard", "-i", "-t", "image/png"],
@@ -244,6 +254,12 @@ class ClipboardManager:
             proc.communicate(png_bytes, timeout=2.5)
             return proc.returncode == 0
         except Exception:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
             return False
 
     def cancel_pending_restore(self):
@@ -273,7 +289,9 @@ class ClipboardManager:
                 self._restore_timer = None
             if self._saved_clip is None:
                 targets = self.read_targets()
-                if "image/png" in targets and not any(t in targets for t in TEXT_TARGETS):
+                if not targets:
+                    self._saved_clip = ("empty", None)
+                elif "image/png" in targets and not any(t in targets for t in TEXT_TARGETS):
                     png = self.read_png()
                     self._saved_clip = ("image", png) if png else ("empty", None)
                 else:
@@ -308,43 +326,53 @@ class ClipboardManager:
             elif kind == "image" and data:
                 self._write_png_raw(data)
 
+    def _close_focus_dpy_unlocked(self):
+        if self._focus_dpy:
+            try:
+                X11.XCloseDisplay(self._focus_dpy)
+            except Exception:
+                pass
+            self._focus_dpy = None
+
     def get_focused_window_class(self) -> tuple[str, str]:
-        """Return (res_name, res_class) of the currently focused X11 window."""
-        dpy = X11.XOpenDisplay(self._display.encode("utf-8"))
-        if not dpy:
-            return ("", "")
-        try:
-            win = c_ulong(0)
-            revert = c_int(0)
-            X11.XGetInputFocus(dpy, byref(win), byref(revert))
-            cur = win.value
-            for _ in range(16):
-                if cur <= 1:
-                    break
-                ch = XClassHint()
-                if X11.XGetClassHint(dpy, cur, byref(ch)):
-                    rn = ctypes.string_at(ch.res_name).decode("utf-8", "ignore") if ch.res_name else ""
-                    rc = ctypes.string_at(ch.res_class).decode("utf-8", "ignore") if ch.res_class else ""
-                    if ch.res_name:
-                        X11.XFree(ch.res_name)
-                    if ch.res_class:
-                        X11.XFree(ch.res_class)
-                    return (rn, rc)
-                root, parent = c_ulong(0), c_ulong(0)
-                children = POINTER(c_ulong)()
-                nchildren = c_uint(0)
-                if not X11.XQueryTree(dpy, cur, byref(root), byref(parent), byref(children), byref(nchildren)):
-                    break
-                if children:
-                    X11.XFree(children)
-                if parent.value == 0 or parent.value == root.value:
-                    break
-                cur = parent.value
-            return ("", "")
-        except Exception:
-            return ("", "")
-        finally:
-            X11.XCloseDisplay(dpy)
+        """Return (res_name, res_class) of the currently focused X11 window (persistent dpy)."""
+        with self._focus_lock:
+            if not self._focus_dpy:
+                self._focus_dpy = X11.XOpenDisplay(self._display.encode("utf-8"))
+            dpy = self._focus_dpy
+            if not dpy:
+                return ("", "")
+            try:
+                win = c_ulong(0)
+                revert = c_int(0)
+                X11.XGetInputFocus(dpy, byref(win), byref(revert))
+                cur = win.value
+                for _ in range(16):
+                    if cur <= 1:
+                        break
+                    ch = XClassHint()
+                    if X11.XGetClassHint(dpy, cur, byref(ch)):
+                        rn = ctypes.string_at(ch.res_name).decode("utf-8", "ignore") if ch.res_name else ""
+                        rc = ctypes.string_at(ch.res_class).decode("utf-8", "ignore") if ch.res_class else ""
+                        if ch.res_name:
+                            X11.XFree(ch.res_name)
+                        if ch.res_class:
+                            X11.XFree(ch.res_class)
+                        return (rn, rc)
+                    root, parent = c_ulong(0), c_ulong(0)
+                    children = POINTER(c_ulong)()
+                    nchildren = c_uint(0)
+                    if not X11.XQueryTree(dpy, cur, byref(root), byref(parent), byref(children), byref(nchildren)):
+                        break
+                    if children:
+                        X11.XFree(children)
+                    if parent.value == 0 or parent.value == root.value:
+                        break
+                    cur = parent.value
+                return ("", "")
+            except Exception:
+                self._close_focus_dpy_unlocked()
+                return ("", "")
 
     def is_focused_terminal(self) -> bool:
         rn, rc = self.get_focused_window_class()
@@ -365,6 +393,8 @@ class ClipboardManager:
         if self._thread is not None:
             self._thread.join(timeout=1.5)
             self._thread = None
+        with self._focus_lock:
+            self._close_focus_dpy_unlocked()
 
     def _inspect_and_emit(self, loop, on_change):
         targets = self.read_targets()
