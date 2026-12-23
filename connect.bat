@@ -46,6 +46,15 @@ rem Locate local Python for direct physical-NIC TCP_NODELAY proxy + Windows clip
 set "PYEXE="
 for /f "delims=" %%p in ('where python 2^>nul') do if not defined PYEXE set "PYEXE=%%p"
 
+rem Auto-discover active host IP (falls back from HOST_LAN -> direct cable -> hotspot -> <user>.local -> VPN)
+if defined PYEXE if exist "%~dp0client\find_host.py" (
+    for /f "delims=" %%h in ('"%PYEXE%" "%~dp0client\find_host.py" "%HOST%" "%SSH_USER%" "%HOST_VPN%" 2^>nul') do (
+        if not "%%h"=="" set "HOST=%%h"
+    )
+)
+set "TARGET=%SSH_USER%@%HOST%"
+title Remote Screen v3 - %TARGET% (%GEAR% fps)
+
 rem Persistent local random auth token so existing browser tabs auto-reconnect seamlessly
 set "TOKFILE=%~dp0client\.screen_token"
 set "TOKEN="

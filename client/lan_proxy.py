@@ -13,18 +13,57 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import socket
 import struct
+import subprocess
 import sys
 import time
 from urllib.parse import quote
 
 MAX_CLIP_BYTES = 2 * 1024 * 1024
 EXCLUDED_PREFIXES = ("127.", "169.254.", "198.18.", "198.19.")
-VIRTUAL_NETS = (
-    ipaddress.ip_network("192.168.163.0/24"),
-    ipaddress.ip_network("192.168.239.0/24"),
+VIRTUAL_ADAPTER_KEYWORDS = (
+    "vmware",
+    "virtualbox",
+    "vbox",
+    "hyper-v",
+    "vethernet",
+    "wsl",
+    "docker",
+    "wintun",
+    "wireguard",
+    "tailscale",
+    "zerotier",
+    "tap-windows",
+    "openvpn",
+    "clash",
+    "mihomo",
+    "sing-box",
+    "tunnel",
+    "bluetooth",
+    "npcap",
+    "loopback",
+    "hamachi",
+    "radmin",
 )
+
+
+def _parse_extra_virtual_nets():
+    nets = []
+    raw = os.environ.get("SSH_SCREEN_VIRTUAL_NETS", "")
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            pass
+    return tuple(nets)
+
+
+VIRTUAL_NETS = _parse_extra_virtual_nets()
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 OP_CONT = 0x0
@@ -161,26 +200,71 @@ else:
 
 # --- Physical-NIC Forwarding Helpers -----------------------------------------
 
+def _win_virtual_ips() -> set:
+    """Detect local IPv4 addresses belonging to virtual/VPN adapters on Windows.
+
+    Keeps Microsoft Wi-Fi Direct Virtual Adapter (used by Windows Mobile Hotspot)
+    eligible while excluding VMware/VirtualBox/Hyper-V/WSL/VPN/Bluetooth NICs.
+    """
+    if sys.platform != "win32":
+        return set()
+    virt = set()
+    try:
+        kwargs = {
+            "stderr": subprocess.DEVNULL,
+            "timeout": 2.0,
+            "text": True,
+            "errors": "ignore",
+        }
+        if hasattr(subprocess, "CREATE_NO_WINDOW"):
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        out = subprocess.check_output(["ipconfig", "/all"], **kwargs)
+    except Exception:
+        return virt
+    sec_name = ""
+    sec_desc = ""
+    for line in out.splitlines():
+        if line and not line[0].isspace() and line.rstrip().endswith(":"):
+            sec_name = line.strip()
+            sec_desc = ""
+            continue
+        low = line.lower()
+        if "description" in low or "描述" in line:
+            sec_desc = line.split(":", 1)[-1].strip()
+        elif "ipv4" in low:
+            m = re.search(r"(\d{1,3}(?:\.\d{1,3}){3})", line)
+            if m:
+                combined = f"{sec_name} {sec_desc}".lower()
+                if any(k in combined for k in VIRTUAL_ADAPTER_KEYWORDS):
+                    virt.add(m.group(1))
+    return virt
+
+
 def pick_physical_bind_ip(target_ip_str: str):
     try:
         target = ipaddress.ip_address(target_ip_str)
     except ValueError:
         return None
-    target_24 = ipaddress.ip_network(f"{target}/24", strict=False)
+    is_link_local = target.is_link_local
+    prefix_len = 16 if is_link_local else 24
+    target_net = ipaddress.ip_network(f"{target}/{prefix_len}", strict=False)
     addrs = []
     for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
         ip_s = info[4][0]
         if ip_s not in addrs:
             addrs.append(ip_s)
+    virt_ips = _win_virtual_ips()
     candidates = [
         ip_s for ip_s in addrs
-        if not ip_s.startswith(EXCLUDED_PREFIXES)
+        if not ip_s.startswith("127.")
+        and ip_s not in virt_ips
+        and (is_link_local or not ip_s.startswith(EXCLUDED_PREFIXES))
         and all(ipaddress.ip_address(ip_s) not in net for net in VIRTUAL_NETS)
     ]
     for ip_s in candidates:
-        if ipaddress.ip_network(f"{ip_s}/24", strict=False) == target_24:
+        if ipaddress.ip_network(f"{ip_s}/{prefix_len}", strict=False) == target_net:
             return ip_s
-    return candidates[0] if candidates else None
+    return None if is_link_local else (candidates[0] if candidates else None)
 
 
 def configure_sock(sock: socket.socket):

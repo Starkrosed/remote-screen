@@ -24,6 +24,7 @@ remote-screen/
 │   └── example.ini          # 备用多主机配置模板
 ├── client/
 │   ├── lan_proxy.py         # 本地低延迟直连代理 + Windows 后台双向剪贴板同步
+│   ├── find_host.py         # 多网络自动寻址（固定 LAN / 有线直连 / 移动热点 / mDNS）
 │   ├── _config.bat          # 配置解析公共脚本
 │   └── setup-key.bat        # 新主机 SSH 免密公钥安装助手
 ├── server/
@@ -66,6 +67,7 @@ remote-screen/
 
 ### 3. 日常连接
 直接双击根目录的 **`connect.bat`**（全程约 3~5 秒）：
+- 启动前通过 `client/find_host.py` 自动探测目标主机当前可用地址（依次尝试 `config.ini` 中的 `HOST_LAN`、网线直连 `169.254.x.x`、Windows 移动热点局域网设备、`<SSH_USER>.local` mDNS 及可选 `HOST_VPN`），切换网络环境无需手动改 IP；
 - 自动拉起远端 `screen_server.py` 与本地最小化 `lan-proxy` 窗口，并弹出浏览器桌面；
 - 关掉最小化的 `lan-proxy` 窗口即断开本地转发。
 
