@@ -48,7 +48,7 @@ for /f "delims=" %%p in ('where python 2^>nul') do if not defined PYEXE set "PYE
 
 rem Auto-discover active host IP (falls back from HOST_LAN -> direct cable -> hotspot -> <user>.local -> VPN)
 if defined PYEXE if exist "%~dp0client\find_host.py" (
-    for /f "delims=" %%h in ('"%PYEXE%" "%~dp0client\find_host.py" "%HOST%" "%SSH_USER%" "%HOST_VPN%" 2^>nul') do (
+    for /f "usebackq delims=" %%h in (`call "%PYEXE%" "%~dp0client\find_host.py" "%HOST%" "%SSH_USER%" "%HOST_VPN%" 2^>nul`) do (
         if not "%%h"=="" set "HOST=%%h"
     )
 )
@@ -61,7 +61,7 @@ set "TOKEN="
 if exist "%TOKFILE%" set /p TOKEN=<"%TOKFILE%"
 if not defined TOKEN (
     if defined PYEXE (
-        for /f "delims=" %%t in ('"%PYEXE%" -c "import secrets; print(secrets.token_hex(16))"') do set "TOKEN=%%t"
+        for /f "usebackq delims=" %%t in (`call "%PYEXE%" -c "import secrets; print(secrets.token_hex(16))"`) do set "TOKEN=%%t"
     ) else (
         set "TOKEN=%RANDOM%%RANDOM%%RANDOM%%RANDOM%"
     )
@@ -133,7 +133,7 @@ exit /b 0
 
 :fail
 echo.
-echo  [!] Startup failed. Remote log:
+echo  [x] Startup failed. Remote log:
 ssh %SSHOPT% %TARGET% "tail -n 25 %REMOTE_DIR%/ssh-screen.log" 2>nul
 :fail_pause
 pause

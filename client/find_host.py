@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Fast parallel SSH host auto-discovery for connect.bat (LAN, hotspot, mDNS, direct cable)."""
 
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 import re
